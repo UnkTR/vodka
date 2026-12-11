@@ -1810,7 +1810,7 @@ impl Store {
         // LarpCeption port: over the card's target, keep at least `kept_floor`
         // of kept textures, so a tight budget does not drop them all and make the
         // streamer load them again.
-        let floor = kept_floor().min(self.limit);
+        let floor = kept_floor(f.target()).min(self.limit);
         while free < asked && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
@@ -1842,11 +1842,12 @@ impl Store {
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
 /// On tight-budget cards (target under 8 GiB, e.g. 8 GB GPUs) cap retained
-/// evicted mips at 64 MiB so active textures and RT keep VRAM residency.
+/// evicted mips at 192 MiB so high-speed texture streaming avoids thrashing
+/// while leaving active textures and RT enough VRAM residency.
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
     cap.unwrap_or_else(|| {
         if target < (8 << 30) {
-            64 << 20
+            192 << 20
         } else {
             (target / 24).clamp(128 << 20, 512 << 20)
         }
@@ -1854,21 +1855,24 @@ fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
 }
 
 /// Minimum kept mip textures retained even while over the VRAM target
-/// (`LARP_KEPT_FLOOR_MB`, default `384` MiB; `0` disables). LarpCeption port:
-/// it keeps a tight budget from dropping every kept texture and thrashing the
-/// streamer; it changes nothing under budget.
-fn kept_floor() -> u64 {
-    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *FLOOR.get_or_init(|| {
-        let bytes = parse_kept_floor(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
-        tracing::info!(mb = bytes >> 20, "kept mip levels: over-budget retention floor (LARP_KEPT_FLOOR_MB)");
-        bytes
-    })
+/// (`LARP_KEPT_FLOOR_MB`, default `128` MiB under 8 GiB target, `384` MiB
+/// otherwise; `0` disables). Keeps a tight budget from dropping every kept
+/// texture and thrashing the streamer while driving fast.
+fn kept_floor(target: u64) -> u64 {
+    static FLOOR_OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    let explicit = *FLOOR_OVERRIDE.get_or_init(|| {
+        let parsed = parse_kept_floor_override(std::env::var("LARP_KEPT_FLOOR_MB").ok().as_deref());
+        let effective = parsed.unwrap_or(if target < (8 << 30) { 128 << 20 } else { 384 << 20 });
+        tracing::info!(mb = effective >> 20, "kept mip levels: over-budget retention floor (LARP_KEPT_FLOOR_MB)");
+        parsed
+    });
+    explicit.unwrap_or(if target < (8 << 30) { 128 << 20 } else { 384 << 20 })
 }
 
-fn parse_kept_floor(value: Option<&str>) -> u64 {
-    let mb = value.and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(384);
-    mb.min(1 << 20) << 20
+fn parse_kept_floor_override(value: Option<&str>) -> Option<u64> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map(|mb| mb.min(1 << 20) << 20)
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -3104,8 +3108,8 @@ mod kept_limit_tests {
 
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(0, None), 64 << 20);
-        assert_eq!(kept_limit(6500 << 20, None), 64 << 20);
+        assert_eq!(kept_limit(0, None), 192 << 20);
+        assert_eq!(kept_limit(6500 << 20, None), 192 << 20);
         assert_eq!(kept_limit(9600 << 20, None), 400 << 20);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);

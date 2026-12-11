@@ -137,8 +137,8 @@ use crate::object::This;
 const BLOCK: u32 = 256;
 /// Frames after its last use at which a kept view is let go, and how often
 /// the submitting thread looks.
-const IDLE_FRAMES: u64 = 4;
-const SWEEP_FRAMES: u64 = 4;
+const IDLE_FRAMES: u64 = 16;
+const SWEEP_FRAMES: u64 = 8;
 /// The views of per-frame memory a thread has in one set at most: past it
 /// the thread begins another set within the frame (a title that presents
 /// nothing for a long time has no frames to end one).
@@ -1586,14 +1586,15 @@ fn stage_fast_on() -> bool {
     })
 }
 
-/// A use at frame `now` noted in `used`: written at most once every 8 frames
+/// A use at frame `now` noted in `used`: written at most once every 4 frames
 /// when `stage_fast_on()` (else once per frame) to avoid cross-core MESI
-/// invalidations on shared `TABLE`/`PLACED_TABLE` cache lines.
+/// invalidations on shared `TABLE`/`PLACED_TABLE` cache lines while refreshing
+/// active views at least 3x inside `IDLE_FRAMES = 16`.
 #[inline]
 fn touch(used: &AtomicU64, now: u64) {
     let prev = used.load(Relaxed);
     if stage_fast_on() {
-        if now.wrapping_sub(prev) >= 8 || prev == 0 {
+        if now.wrapping_sub(prev) >= 4 || prev == 0 {
             used.store(now, Relaxed);
         }
     } else if prev != now {

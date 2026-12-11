@@ -51,8 +51,8 @@
 //! flight landed or by which flip, and whether it carried the bytes the
 //! list was sent beside, or never within [`FOLLOW_FLIPS`] flips.
 
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -218,9 +218,144 @@ struct Heap {
     /// Title memory `[start, end)`: the heap's title buffer.
     start: usize,
     end: usize,
+    /// Persistent CPU-mapped ReBAR `GPU_UPLOAD` pointer (`0` when backed by
+    /// `DEFAULT` + copy queue).
+    #[allow(dead_code)]
+    mapped: usize,
     /// Its copy, the fed heap (`Shadow::fed`), which holds the card buffer.
     #[allow(dead_code)]
     shadow: Arc<Shadow>,
+}
+
+/// Persistent ReBAR `GPU_UPLOAD` mapping address for the fed heap (`0` when
+/// copy-queue staging is used or before [`fill`]).
+static MAPPED_BASE: AtomicUsize = AtomicUsize::new(0);
+/// Flip-flopped epoch bit (`0` or `1`) paired via a Dekker `SeqCst` protocol
+/// with [`SHARD_IN_FLIGHT`] / [`IN_FLIGHT`] so `written()` direct writes finish
+/// cleanly before `send()` lets the graphics queue execute.
+static EPOCH: AtomicUsize = AtomicUsize::new(0);
+/// Whether any lock-free direct ReBAR writes landed since the last `send()`.
+static DIRECT_DIRTY: AtomicBool = AtomicBool::new(false);
+/// Serializes draining on the ReBAR `EPOCH` handoff.
+static DRAIN_LOCK: Mutex<()> = Mutex::new(());
+
+/// `LARP_HEAPFEED_FAST=0` forces per-write `_mm_sfence()` and unconditional
+/// `DIRECT_DIRTY` stores on ReBAR writes (default ON).
+#[inline]
+fn heapfeed_fast_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_HEAPFEED_FAST").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// `LARP_HEAPFEED_SHARD_INFLIGHT=0` falls back to the unsharded `IN_FLIGHT`
+/// epoch counters (default ON: 16 padded per-thread shards eliminate MESI bounce).
+#[inline]
+fn shard_inflight_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_HEAPFEED_SHARD_INFLIGHT").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+static IN_FLIGHT: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
+const IN_FLIGHT_SHARDS: usize = 16;
+
+#[repr(align(128))]
+struct InFlightShard([AtomicUsize; 2]);
+
+static SHARD_IN_FLIGHT: [InFlightShard; IN_FLIGHT_SHARDS] =
+    [const { InFlightShard([const { AtomicUsize::new(0) }; 2]) }; IN_FLIGHT_SHARDS];
+static NEXT_IN_FLIGHT_SHARD: AtomicUsize = AtomicUsize::new(0);
+
+#[inline]
+fn my_inflight_shard() -> usize {
+    thread_local! {
+        static IDX: std::cell::Cell<usize> = const { std::cell::Cell::new(usize::MAX) };
+    }
+    IDX.with(|c| {
+        let i = c.get();
+        if i != usize::MAX {
+            i
+        } else {
+            let assigned = NEXT_IN_FLIGHT_SHARD.fetch_add(1, Ordering::Relaxed) & (IN_FLIGHT_SHARDS - 1);
+            c.set(assigned);
+            assigned
+        }
+    })
+}
+
+static WAIT_MTX: Mutex<()> = Mutex::new(());
+static WAIT_CV: Condvar = Condvar::new();
+static WAITERS: AtomicUsize = AtomicUsize::new(0);
+
+struct InFlightGuard {
+    slot: usize,
+    shard: usize,
+}
+
+impl InFlightGuard {
+    #[inline]
+    fn enter(slot: usize) -> Self {
+        if shard_inflight_on() {
+            let shard = my_inflight_shard();
+            SHARD_IN_FLIGHT[shard].0[slot].fetch_add(1, Ordering::SeqCst);
+            Self { slot, shard }
+        } else {
+            IN_FLIGHT[slot].fetch_add(1, Ordering::SeqCst);
+            Self { slot, shard: usize::MAX }
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        let prev = if self.shard != usize::MAX {
+            SHARD_IN_FLIGHT[self.shard].0[self.slot].fetch_sub(1, Ordering::SeqCst)
+        } else {
+            IN_FLIGHT[self.slot].fetch_sub(1, Ordering::SeqCst)
+        };
+        if prev == 1 && WAITERS.load(Ordering::SeqCst) != 0 {
+            let _g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+            WAIT_CV.notify_all();
+        }
+    }
+}
+
+#[inline]
+fn any_in_flight(slot: usize) -> bool {
+    if shard_inflight_on() {
+        SHARD_IN_FLIGHT.iter().any(|s| s.0[slot].load(Ordering::SeqCst) != 0)
+    } else {
+        IN_FLIGHT[slot].load(Ordering::SeqCst) != 0
+    }
+}
+
+#[inline]
+fn wait_in_flight(slot: usize) {
+    if !any_in_flight(slot) {
+        return;
+    }
+    for _ in 0..64 {
+        std::hint::spin_loop();
+        if !any_in_flight(slot) {
+            return;
+        }
+    }
+    WAITERS.fetch_add(1, Ordering::SeqCst);
+    let mut g = WAIT_MTX.lock().unwrap_or_else(|e| e.into_inner());
+    while any_in_flight(slot) {
+        g = WAIT_CV.wait(g).unwrap_or_else(|e| e.into_inner());
+    }
+    drop(g);
+    WAITERS.fetch_sub(1, Ordering::Release);
 }
 
 /// Maximum announcement size buffered into cached RAM for coalescing before
@@ -1409,6 +1544,21 @@ fn cards_own_mine<R>(f: impl FnOnce(Option<&[(usize, usize)]>) -> R) -> R {
     })
 }
 
+/// Returns `[from, to)` split around [`CARDS_OWN`] when non-empty.
+#[inline]
+fn outside_pieces(from: usize, to: usize) -> OutsidePieces {
+    if CARDS_OWN_ANY.load(Ordering::Acquire) {
+        cards_own_mine(|own| {
+            let own = own?;
+            let i = own.partition_point(|&(_, b)| b <= from);
+            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own))
+        })
+    } else {
+        None
+    }
+    .unwrap_or_else(|| OutsidePieces::single(from, to))
+}
+
 /// [`written`] through this thread's shard, the heap made: false when the
 /// shards are off (the caller goes the feed's way).
 fn written_sharded(address: usize, end: usize, event: Event) -> bool {
@@ -1431,19 +1581,7 @@ fn written_sharded(address: usize, end: usize, event: Event) -> bool {
     if from >= to {
         return true;
     }
-    // The usual case, no card's own range met: one piece, nothing allocated.
-    // Even when `cards_own` splits the range, `OutsidePieces` keeps up to
-    // `OUTSIDE_INLINE` pieces on the stack with zero heap allocations.
-    let pieces = if CARDS_OWN_ANY.load(Ordering::Acquire) {
-        cards_own_mine(|own| {
-            let own = own?;
-            let i = own.partition_point(|&(_, b)| b <= from);
-            own.get(i).is_some_and(|&(a, _)| a < to).then(|| outside(from, to, own))
-        })
-    } else {
-        None
-    }
-    .unwrap_or_else(|| OutsidePieces::single(from, to));
+    let pieces = outside_pieces(from, to);
     let kept: usize = pieces.iter().map(|&(a, b)| b - a).sum();
     if kept < to - from {
         count(REFUSED, 1);
@@ -1732,6 +1870,7 @@ fn no_upload_memory() {
 pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
     let (start, len) = shadow.span();
     let (start, end) = (start as usize, (start + len) as usize);
+    let mapped = shadow.fed_mapped;
     let mut made: Option<Made> = None;
     loop {
         let mut feed = feed();
@@ -1744,7 +1883,22 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if check_on() {
             feed.model = Some(vec![0; end - start]);
         }
-        if let Err(want) = feed.queue(start, start, end, &mut made) {
+        if mapped != 0 {
+            #[cfg(feature = "diagnostics")]
+            if let Some(model) = &mut feed.model {
+                take(start, model.as_mut_ptr(), end - start);
+                // SAFETY: `mapped` covers `end - start` bytes of GPU_UPLOAD VRAM.
+                unsafe { std::ptr::copy_nonoverlapping(model.as_ptr(), mapped as *mut u8, end - start) };
+            } else {
+                take(start, mapped as *mut u8, end - start);
+            }
+            #[cfg(not(feature = "diagnostics"))]
+            take(start, mapped as *mut u8, end - start);
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                std::arch::x86_64::_mm_sfence();
+            }
+        } else if let Err(want) = feed.queue(start, start, end, &mut made) {
             #[cfg(feature = "diagnostics")]
             {
                 feed.model = None;
@@ -1769,17 +1923,24 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  each list's submission over the ranges its binds read"
             );
         }
-        feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
+        feed.heap = Some(Heap { start, end, mapped, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
+        MAPPED_BASE.store(mapped, Ordering::Release);
         RANGE[0].store(start as u64, Ordering::Release);
         RANGE[1].store(end as u64, Ordering::Release);
         drop(feed);
         drop(made);
-        tracing::info!(
-            "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
-             title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
-        );
+        if mapped != 0 {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: direct ReBAR GPU_UPLOAD VRAM (LARP_REBAR_FED_HEAP=1); zero staging copies, zero copy-queue sync"
+            );
+        } else {
+            tracing::info!(
+                "the title's graphics heap {start:#x}+{len:#x}: one buffer in the card's memory, fed from title memory at the \
+                 title's announcements through the copy queue; nothing compared, nothing fetched back, no guards"
+            );
+        }
         return true;
     }
 }
@@ -1968,6 +2129,54 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    let mapped_base = MAPPED_BASE.load(Ordering::Acquire);
+    #[cfg(feature = "diagnostics")]
+    let checking = check_on();
+    #[cfg(not(feature = "diagnostics"))]
+    let checking = false;
+    // Lock-free ReBAR GPU_UPLOAD direct write fast path: skips `FEED.lock()`,
+    // shards, and copy-queue staging via a SeqCst Dekker epoch handoff against `send()`.
+    if stop != 0 && mapped_base != 0 && !checking {
+        let from = address.max(start);
+        let to = end.min(stop);
+        if from < to {
+            let _guard = loop {
+                let slot = EPOCH.load(Ordering::Acquire) & 1;
+                let g = InFlightGuard::enter(slot);
+                if (EPOCH.load(Ordering::SeqCst) & 1) == slot {
+                    break g;
+                }
+                drop(g);
+            };
+            if !heapfeed_fast_on() || !DIRECT_DIRTY.load(Ordering::Relaxed) {
+                DIRECT_DIRTY.store(true, Ordering::Release);
+            }
+            let pieces = outside_pieces(from, to);
+            let mut kept = 0usize;
+            for (a, b) in pieces {
+                let n = b - a;
+                // SAFETY: `mapped_base` covers `[start, stop)` of persistently mapped
+                // ReBAR `GPU_UPLOAD` VRAM and `start <= a < b <= stop`.
+                let dst = unsafe { (mapped_base as *mut u8).add(a - start) };
+                take(a, dst, n);
+                kept += n;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, n as u64);
+            }
+            if kept > 0 && !heapfeed_fast_on() {
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    std::arch::x86_64::_mm_sfence();
+                }
+            }
+            let passed = to - from;
+            if kept < passed {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (passed - kept) as u64);
+            }
+        }
         return;
     }
     if written_sharded(address, end, event) {
@@ -3094,9 +3303,11 @@ fn lie_line(frames: f64) {
     );
 }
 
-/// Whether copies wait for a submission ([`send`]).
+/// Whether copies or direct ReBAR writes wait for a submission ([`send`]).
 pub(crate) fn queued() -> bool {
     QUEUED.load(Ordering::Acquire)
+        || DIRECT_DIRTY.load(Ordering::Acquire)
+        || (MAPPED_BASE.load(Ordering::Acquire) != 0 && (any_in_flight(0) || any_in_flight(1)))
 }
 
 /// Invokes `on_taken(arena)` once per original staging cut represented by
@@ -3117,6 +3328,13 @@ fn take_queued_pieces<T>(
 /// Sends the queued heap bytes ahead of submission `number`. Staging cuts
 /// remain alive until that submission finishes on its own queue.
 pub(crate) fn send(number: u64, send: impl FnOnce(&[CopyUp<&ID3D12Resource>])) {
+    if MAPPED_BASE.load(Ordering::Acquire) != 0 && !QUEUED.load(Ordering::Acquire) {
+        let _drain = DRAIN_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        DIRECT_DIRTY.store(false, Ordering::Release);
+        let slot = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
+        wait_in_flight(slot);
+        return;
+    }
     if !QUEUED.load(Ordering::Acquire) {
         return;
     }
@@ -4529,5 +4747,22 @@ mod tests {
             "heapfeed partition+coalesce (2500 small x 60 large, {ITERS} iters): old={old_ms:.2} ms -> new={new_ms:.2} ms ({:.2}x)",
             old_ms / new_ms
         );
+    }
+
+    #[test]
+    fn rebar_epoch_handoff_waits_for_in_flight_writers_before_returning() {
+        let slot = EPOCH.load(Ordering::Acquire) & 1;
+        assert!(!any_in_flight(slot));
+        let guard = InFlightGuard::enter(slot);
+        assert!(any_in_flight(slot));
+        let prev = EPOCH.fetch_xor(1, Ordering::SeqCst) & 1;
+        assert_eq!(prev, slot);
+        let worker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            drop(guard);
+        });
+        wait_in_flight(prev);
+        assert!(!any_in_flight(prev));
+        worker.join().unwrap();
     }
 }

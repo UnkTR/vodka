@@ -167,8 +167,9 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, otherwise use a third of the lesser
-/// of its dedicated memory and the current process budget, rounded to 64 KiB.
+/// present. For an adapter under 10 GiB, scale the lesser of its dedicated
+/// memory and the current process budget (48% on 7–10 GiB cards, 1/3 under 7 GiB),
+/// rounded down to 64 KiB.
 fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -176,14 +177,28 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if physical == 0 || physical >= (10 << 30) {
         return 0;
     }
-    (process_budget.min(physical) / 3) & !0xFFFF
+    let cap = process_budget.min(physical);
+    if physical >= (7 << 30) {
+        ((cap * 48) / 100) & !0xFFFF
+    } else {
+        (cap / 3) & !0xFFFF
+    }
 }
 
-/// The target the launch asked for (`larp run --stream-budget`) lowers
-/// the category budgets in its ratio to the console pool. Where the
-/// launch asked for none and the adapter's dedicated
-/// memory is under 10 GiB, a third of the smaller of that and the
-/// process's card budget is used instead ([`auto_category_target`]).
+/// Optional `LARP_STREAM_BUDGET_MB` override in MiB, rounded down to 64 KiB.
+fn env_stream_budget() -> u64 {
+    std::env::var("LARP_STREAM_BUDGET_MB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .and_then(|mb| mb.checked_shl(20))
+        .map(|b| b & !0xFFFF)
+        .unwrap_or(0)
+}
+
+/// The target the launch asked for (`larp run --stream-budget` or
+/// `LARP_STREAM_BUDGET_MB`) lowers the category budgets in its ratio to the
+/// console pool. Where neither is set and the adapter's dedicated memory is
+/// under 10 GiB, [`auto_category_target`] computes the scaling target.
 ///
 /// The title's budgets are constants its graphics init sets by the console
 /// it sees (`xmem_set_stream_budgets`). When a category is over budget,
@@ -202,10 +217,18 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
 /// multiple of 64 KiB. A target at or above the native pool changes nothing.
 fn lower_categories() {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let env_asked = if asked == 0 { env_stream_budget() } else { 0 };
+    let effective = if asked != 0 { asked } else { env_asked };
+    let source = if asked != 0 {
+        "--stream-budget"
+    } else if env_asked != 0 {
+        "LARP_STREAM_BUDGET_MB"
+    } else {
+        "auto for this card's memory"
+    };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_category_target(asked, process, physical);
+    let asked = auto_category_target(effective, process, physical);
     if asked == 0 {
         return;
     }
@@ -1698,8 +1721,9 @@ mod tests {
         const MIB: u64 = 1 << 20;
         assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
         assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), ((8 << 30) / 3) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), 2 << 30);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), (((8 << 30) * 48) / 100) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), (((6 << 30) * 48) / 100) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30), (2 << 30) & !0xFFFF);
         assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
         assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);

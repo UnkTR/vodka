@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 53] = [
+const RUNTIME_ONLY: [&str; 60] = [
     "LARP_PRELOAD",
     "LARP_KEEP_GRAPHICS_PIPELINES",
     "LARP_KEEP_DRAWN_PIPELINES",
@@ -113,6 +113,14 @@ const RUNTIME_ONLY: [&str; 53] = [
     "LARP_FAST_TANF",
     "LARP_FAST_SCAN_4DA9EC0",
     "LARP_STAGE_FAST",
+    // Streaming, ReBAR heapfeed, and allocator tuning knobs (runtime-only).
+    "LARP_STREAM_BUDGET_MB",
+    "LARP_KEPT_FLOOR_MB",
+    "LARP_REBAR_FED_HEAP",
+    "LARP_HEAPFEED_FAST",
+    "LARP_HEAPFEED_SHARD_INFLIGHT",
+    "LARP_ALLOCATOR_TRIM",
+    "LARP_ALLOCATOR_POOL_OPT",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
