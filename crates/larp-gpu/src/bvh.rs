@@ -40,7 +40,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
-    if crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>()) {
+    if crate::rt::rt_fast_read_on()
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
         return Some(v);
     }
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
@@ -66,7 +68,10 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     };
     let blocks = u64::from(d0 & 0x1FFFF);
     let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    let read_records = !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records);
+    let read_records = !records.is_empty()
+        && ((crate::rt::rt_fast_read_on()
+            && crate::safecopy::copy_known((ib + 12) as *const u8, records.as_mut_ptr(), records.len()))
+            || crate::host::read_into((ib + 12) as *const u8, &mut records));
     packed_indices_len(d0, d1, if read_records { &records } else { &[] })
 }
 

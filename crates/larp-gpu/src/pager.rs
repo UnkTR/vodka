@@ -167,10 +167,11 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 }
 
 /// The target for scaling streaming categories. Use the explicit target when
-/// present. For an adapter under 10 GiB, scale the lesser of its dedicated
-/// memory and the current process budget (48% on 7–10 GiB cards, 1/3 under 7 GiB),
-/// rounded down to 64 KiB.
-fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
+/// present. On 8 GB cards (`>= 7 GiB`) with ample host RAM (`>= 22 GiB`, i.e.
+/// 24–32+ GB PCs), keep Series S's native category budgets untouched (`0`) so
+/// fast-driving texture/foliage streaming never starves; on 16 GB PCs use 48%,
+/// and under 7 GiB use 1/3, rounded down to 64 KiB.
+fn auto_category_target(asked: u64, process_budget: u64, physical: u64, ram_gib: Option<u64>) -> u64 {
     if asked != 0 {
         return asked;
     }
@@ -179,7 +180,11 @@ fn auto_category_target(asked: u64, process_budget: u64, physical: u64) -> u64 {
     }
     let cap = process_budget.min(physical);
     if physical >= (7 << 30) {
-        ((cap * 48) / 100) & !0xFFFF
+        if ram_gib.is_some_and(|gb| gb >= 22) {
+            0
+        } else {
+            ((cap * 48) / 100) & !0xFFFF
+        }
     } else {
         (cap / 3) & !0xFFFF
     }
@@ -228,7 +233,8 @@ fn lower_categories() {
     };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
-    let asked = auto_category_target(effective, process, physical);
+    let ram_gib = crate::pipeline::drawn::installed_ram_gib();
+    let asked = auto_category_target(effective, process, physical, ram_gib);
     if asked == 0 {
         return;
     }
@@ -1719,17 +1725,18 @@ mod tests {
     #[test]
     fn auto_category_target_only_lowers_small_cards_without_an_asked_budget() {
         const MIB: u64 = 1 << 20;
-        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30), 2000 * MIB);
-        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30), (((8 << 30) * 48) / 100) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30), (((6 << 30) * 48) / 100) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30), (2 << 30) & !0xFFFF);
-        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30), 0);
-        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30), 0);
-        assert_eq!(auto_category_target(0, 0, 0), 0);
-        assert_eq!(auto_category_target(0, 8 << 30, 0), 0);
+        assert_eq!(auto_category_target(2000 * MIB, 8 << 30, 8 << 30, Some(31)), 2000 * MIB);
+        assert_eq!(auto_category_target(2000 * MIB, 16 << 30, 16 << 30, Some(31)), 2000 * MIB);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, Some(31)), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 8 << 30, Some(15)), (((8 << 30) * 48) / 100) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 8 << 30, None), (((6 << 30) * 48) / 100) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 6 << 30, 6 << 30, Some(31)), (2 << 30) & !0xFFFF);
+        assert_eq!(auto_category_target(0, 8 << 30, 16 << 30, Some(15)), 0);
+        assert_eq!(auto_category_target(0, 4 << 30, 16 << 30, Some(15)), 0);
+        assert_eq!(auto_category_target(0, 10 << 30, 10 << 30, Some(15)), 0);
+        assert_eq!(auto_category_target(0, 16 << 30, 16 << 30, Some(15)), 0);
+        assert_eq!(auto_category_target(0, 0, 0, None), 0);
+        assert_eq!(auto_category_target(0, 8 << 30, 0, Some(31)), 0);
     }
 
     static TEST_SERIAL: Mutex<()> = Mutex::new(());

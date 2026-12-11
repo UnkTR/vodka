@@ -61,7 +61,7 @@ const FILE: &str = "drawn-pipelines.txt";
 const RUN: &str = "--";
 /// The default cap with 16 GB of RAM or less, and with more.
 const CAP_SMALL: usize = 2_048;
-const CAP: usize = 4_096;
+const CAP: usize = 8_192;
 /// Installed RAM (in whole GiB, as the system counts it: a 16 GB PC has
 /// 15) up to which [`CAP_SMALL`] is the default.
 const SMALL_RAM_GIB: u64 = 16;
@@ -142,7 +142,7 @@ fn cap() -> Option<usize> {
 }
 
 /// Installed RAM in whole GiB as the system counts it; `None` if not known.
-fn installed_ram_gib() -> Option<u64> {
+pub(crate) fn installed_ram_gib() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
     // SAFETY: plain data the call fills in.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };

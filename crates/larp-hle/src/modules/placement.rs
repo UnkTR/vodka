@@ -497,7 +497,12 @@ fn frame_thread() {
 }
 
 /// Binds a heavy background worker thread (pipeline compilers, driver cache
-/// maintenance) to [`offload_to`] so it stays off the title's L3 cache domain.
+/// maintenance, or DirectStorage decompression) to [`offload_to`] so it stays
+/// off the title's L3 cache domain.
+pub(crate) fn offload_thread() {
+    background_thread();
+}
+
 fn background_thread() {
     let Some(mask) = offload_to() else { return };
     if mask == 0 {

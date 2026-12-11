@@ -8,6 +8,7 @@ on:
       - opt/8940hx-rtx5060-v2
       - opt/8940hx-rtx5060-v3
       - opt/8940hx-rtx5060-v4
+      - opt/8940hx-rtx5060-v5
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -83,7 +84,7 @@ jobs:
       - name: Stage artifact
         shell: pwsh
         run: |
-          $out = 'dist\vodka-8940hx-rtx5060-v4'
+          $out = 'dist\vodka-8940hx-rtx5060-v5'
           New-Item -ItemType Directory -Force -Path $out | Out-Null
           Copy-Item 'target\x86_64-pc-windows-msvc\release\vodka.exe' $out -Force
           if (Test-Path 'target\x86_64-pc-windows-msvc\release\vodka.pdb') {
@@ -91,13 +92,13 @@ jobs:
           }
           Copy-Item 'target\shader-replace' $out -Recurse -Force
           Copy-Item 'LICENSE' $out -Force
-          Compress-Archive -Path "$out\*" -DestinationPath 'dist\vodka-8940hx-rtx5060-v4.zip' -Force
+          Compress-Archive -Path "$out\*" -DestinationPath 'dist\vodka-8940hx-rtx5060-v5.zip' -Force
 
       - name: Upload artifact
         uses: actions/upload-artifact@v4
         with:
-          name: vodka-8940hx-rtx5060-v4
-          path: dist/vodka-8940hx-rtx5060-v4.zip
+          name: vodka-8940hx-rtx5060-v5
+          path: dist/vodka-8940hx-rtx5060-v5.zip
           if-no-files-found: error
           retention-days: 14
 
