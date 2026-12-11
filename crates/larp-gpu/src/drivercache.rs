@@ -48,6 +48,7 @@ struct CacheView {
 }
 
 fn run(every: u64, trim: bool) {
+    crate::on_background_thread_start();
     use windows::Win32::System::Threading::{
         GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_IDLE,
     };

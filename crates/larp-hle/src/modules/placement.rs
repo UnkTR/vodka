@@ -263,9 +263,19 @@ fn mode() -> Mode {
 pub fn start() {
     if bound_to().is_some() {
         larp_gpu::on_frame_thread(frame_thread);
+        if offload_to().is_some_and(|m| m != 0) {
+            larp_gpu::on_background_thread(background_thread);
+        }
         #[cfg(feature = "diagnostics")]
         larp_gpu::on_report(report);
     }
+}
+
+/// The bound mask (CCD0 / better cores) and offload mask (complement cores,
+/// e.g. CCD1 on dual-CCD CPUs) computed once in [`Mode::Fast`].
+fn masks() -> Option<(usize, usize)> {
+    static MASKS: OnceLock<Option<(usize, usize)>> = OnceLock::new();
+    *MASKS.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
 }
 
 /// The processors the title's threads and the layer's frame threads are
@@ -273,11 +283,17 @@ pub fn start() {
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    masks().map(|(bound, _)| bound)
 }
 
-fn chosen() -> Option<usize> {
+/// The complement processors reserved for heavy background workers (pipeline
+/// compilation, driver cache maintenance) so they do not contend with the
+/// title's L3 cache domain.
+fn offload_to() -> Option<usize> {
+    masks().map(|(_, offload)| offload)
+}
+
+fn chosen() -> Option<(usize, usize)> {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
@@ -298,14 +314,16 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
+    let offload = (allowed as u64) & !wanted;
     tracing::info!(
         bound = listed(wanted),
+        offload = listed(offload),
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; heavy background workers (pipeline compiles, driver cache maintenance) are isolated to \
+         the offload cores"
     );
-    Some(wanted as usize)
+    Some((wanted as usize, offload as usize))
 }
 
 /// Whose a bound thread is.
@@ -401,6 +419,17 @@ extern "system" fn title_start(start: *mut c_void) -> u32 {
 /// Binds a thread of the layer's that does a frame's work (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Binds a heavy background worker thread (pipeline compilers, driver cache
+/// maintenance) to [`offload_to`] so it stays off the title's L3 cache domain.
+fn background_thread() {
+    let Some(mask) = offload_to() else { return };
+    if mask == 0 {
+        return;
+    }
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    let _ = set(current_thread(), mask);
 }
 
 /// The report's line, when threads were bound since the last one.

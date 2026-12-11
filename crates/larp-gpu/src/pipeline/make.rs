@@ -1052,6 +1052,7 @@ pub(crate) fn created(p: Pending) -> Arc<Pending> {
 fn listed() {
     HOLD.store(true, Ordering::Relaxed);
     let spawned = std::thread::Builder::new().name("larp-pipelines-listed".into()).spawn(|| {
+        crate::on_background_thread_start();
         let began = Instant::now();
         // Before any listed pipeline is queued: those it names with a blob on
         // disk are passed over undescribed (`Pending::make`).
@@ -1466,13 +1467,23 @@ fn in_world_worker_cap() -> usize {
     static CAP: OnceLock<usize> = OnceLock::new();
     *CAP.get_or_init(|| {
         let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default = (logical / 6).clamp(1, 3);
+        let offloaded = crate::has_background_offload();
+        let default = if offloaded {
+            (logical / 4).clamp(1, 6)
+        } else {
+            (logical / 6).clamp(1, 3)
+        };
         let cap = std::env::var("LARP_IN_WORLD_PIPELINE_WORKERS")
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .map(|n| n.max(1))
             .unwrap_or(default);
-        tracing::info!(in_world_cap = cap, logical, "host pipeline workers: in-world concurrency cap");
+        tracing::info!(
+            in_world_cap = cap,
+            logical,
+            offloaded,
+            "host pipeline workers: in-world concurrency cap"
+        );
         cap
     })
 }
@@ -1957,6 +1968,7 @@ fn workers() -> bool {
             let spawned = std::thread::Builder::new()
                 .name(format!("larp-pipelines-{i}"))
                 .spawn(move || {
+                    crate::on_background_thread_start();
                     disable_worker_power_throttling();
                     // Its blobs wait for room in the writers' queue; a
                     // title thread's do not (`super::blobs::queue`).

@@ -141,6 +141,25 @@ pub use host::{
     alt_enter, ask_display_mode, display_mode_status, on_every_report, on_failure, on_frame_thread,
     on_report, on_window_input, window_input,
 };
+
+static BACKGROUND_THREAD: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Registers a hook called at the start of heavy background worker threads
+/// (pipeline compilers, manifest loader, driver cache maintenance) so the HLE
+/// placement module can pin them to offload cores (e.g. CCD1 on dual-CCD CPUs).
+pub fn on_background_thread(f: fn()) {
+    let _ = BACKGROUND_THREAD.set(f);
+}
+
+pub(crate) fn on_background_thread_start() {
+    if let Some(f) = BACKGROUND_THREAD.get() {
+        f();
+    }
+}
+
+pub(crate) fn has_background_offload() -> bool {
+    BACKGROUND_THREAD.get().is_some()
+}
 pub use hostmem::title_wc_heap;
 pub use titleviews::title_memory_view;
 /// For the runtime's changes of mapping (`larp-hle` xmem): `f`, a call
