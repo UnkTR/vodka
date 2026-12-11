@@ -99,10 +99,10 @@ fn dxc() -> PathBuf {
 
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
-fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str) -> Result<(), String> {
+fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
     let part = to.with_extension("dxil.part");
     let run = Command::new(dxc)
-        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", "-O3", "-Qstrip_reflect"])
+        .args(["-nologo", "-T", profile, "-E", "main", "-HV", "2021", opt, "-Qstrip_reflect"])
         .arg(from)
         .arg("-Fo")
         .arg(&part)
@@ -156,11 +156,24 @@ fn replacements() {
             continue;
         }
         let to = out.join(format!("{name}.dxil"));
-        if modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include) {
-            continue;
-        }
-        if let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile) {
+        if !modified(&to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+            && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &to, profile, "-O3")
+        {
             failed.push(e);
+        }
+        if name == "191ecaed66eea3b1.compute" {
+            let od_dir = out.join("nvidia-od");
+            if let Err(e) = std::fs::create_dir_all(&od_dir) {
+                failed.push(format!("{}: {e}", od_dir.display()));
+                continue;
+            }
+            println!("cargo:rerun-if-changed={}", od_dir.display());
+            let od_to = od_dir.join(format!("{name}.dxil"));
+            if !modified(&od_to).is_some_and(|made| Some(made) >= from && Some(made) >= include)
+                && let Err(e) = compile(compiler.get_or_insert_with(dxc), path, &od_to, profile, "-Od")
+            {
+                failed.push(e);
+            }
         }
     }
     assert!(failed.is_empty(), "replacement shaders:\n{}", failed.join("\n"));
