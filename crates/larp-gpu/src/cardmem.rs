@@ -132,16 +132,12 @@ impl Figures {
 
     /// The free space the streamed textures' heaps are held at while the
     /// use is near the target (`crate::mips` `Store::trim`): what the
-    /// textures of the next frames take with no heap made. On tight-budget
-    /// (<10 GiB) cards cap this at [`RESERVE_TIGHT`] so evicted textures free
-    /// VRAM sooner; on larger cards keep a sixteenth of the budget, between
-    /// [`RESERVE_LEAST`] and [`RESERVE_MOST`].
+    /// textures of the next frames take with no heap made. A sixteenth of
+    /// the budget, between [`RESERVE_LEAST`] and [`RESERVE_MOST`], so a
+    /// wider [`Figures::target`] safety margin triggers eviction earlier
+    /// rather than delaying it.
     pub(crate) fn reserve(&self) -> u64 {
-        if self.budget < SHARE_UNDER {
-            RESERVE_TIGHT
-        } else {
-            (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
-        }
+        (self.budget / 16).clamp(RESERVE_LEAST, RESERVE_MOST)
     }
 }
 
@@ -149,7 +145,6 @@ impl Figures {
 const MARGIN_LEAST: u64 = 256 << 20;
 const MARGIN_TIGHT: u64 = 384 << 20;
 /// The bounds of [`Figures::reserve`].
-const RESERVE_TIGHT: u64 = 128 << 20;
 const RESERVE_LEAST: u64 = 256 << 20;
 const RESERVE_MOST: u64 = 1 << 30;
 
@@ -463,10 +458,10 @@ mod tests {
     }
 
     #[test]
-    fn tight_cards_keep_a_wider_target_margin_and_smaller_reserve() {
+    fn tight_cards_keep_a_wider_target_margin_without_shrinking_reserve() {
         let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 0 };
         assert_eq!(f.target(), EIGHT_GB_BUDGET - (EIGHT_GB_BUDGET / 12).max(MARGIN_TIGHT));
-        assert_eq!(f.reserve(), RESERVE_TIGHT);
+        assert_eq!(f.reserve(), (EIGHT_GB_BUDGET / 16).clamp(RESERVE_LEAST, RESERVE_MOST));
         let big = Figures { budget: 16 * GIB, system: 16 * GIB, used: 0 };
         assert_eq!(big.target(), 16 * GIB - 16 * GIB / 16);
     }
