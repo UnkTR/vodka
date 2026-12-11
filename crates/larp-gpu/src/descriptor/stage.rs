@@ -1574,10 +1574,29 @@ fn now() -> u64 {
     crate::frame::current() + 1
 }
 
-/// A use at frame `now` noted in `used`: written only if it is another
-/// frame's, so a view's word is written once a frame, not at every use.
+/// `LARP_STAGE_FAST=0` disables coarsened `touch` writes (default ON).
+#[inline]
+fn stage_fast_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_STAGE_FAST").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// A use at frame `now` noted in `used`: written at most once every 8 frames
+/// when `stage_fast_on()` (else once per frame) to avoid cross-core MESI
+/// invalidations on shared `TABLE`/`PLACED_TABLE` cache lines.
+#[inline]
 fn touch(used: &AtomicU64, now: u64) {
-    if used.load(Relaxed) != now {
+    let prev = used.load(Relaxed);
+    if stage_fast_on() {
+        if now.wrapping_sub(prev) >= 8 || prev == 0 {
+            used.store(now, Relaxed);
+        }
+    } else if prev != now {
         used.store(now, Relaxed);
     }
 }

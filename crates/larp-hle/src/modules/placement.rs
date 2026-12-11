@@ -235,10 +235,11 @@ fn split_layer_cache_mask(caches: &[(u64, u64)], fast: u64, title_mask: u64) -> 
 }
 
 /// Whether symmetric multi-CCD splitting (`title` on CCD0, `layer` frame
-/// threads on CCD1) is enabled: on by default; `LARP_CCD_SPLIT=0` disables it.
+/// threads on CCD1) is enabled: off by default so title and layer frame
+/// threads share CCD0's L3 cache (`LARP_CCD_SPLIT=1` opts in).
 fn ccd_split_enabled() -> bool {
-    !std::env::var("LARP_CCD_SPLIT")
-        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "off" | "false"))
+    std::env::var("LARP_CCD_SPLIT")
+        .is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
 /// The host's better cores, as `(title_mask, optional_second_ccd_layer_mask)`:

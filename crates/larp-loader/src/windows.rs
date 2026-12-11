@@ -498,6 +498,11 @@ impl LoadedImage {
                 }
                 // SAFETY: forwarded from the caller of `spawn_main`.
                 unsafe { self.run_tls_callbacks(DLL_PROCESS_ATTACH) };
+                // Eagerly run DLL_THREAD_ATTACH (reason = 2) on `title-main` so dynamic
+                // TLS (`__dyn_tls_on_demand_init`) is initialized before title code runs.
+                if !self.info.is_dll() {
+                    unsafe { self.run_tls_callbacks(2) };
+                }
                 crate::threads::attached(self.base());
                 type Entry = unsafe extern "system" fn(*mut c_void) -> u32;
                 // SAFETY: the entry RVA came from the original image header.

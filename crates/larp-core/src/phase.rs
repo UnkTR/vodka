@@ -328,6 +328,16 @@ pub fn present_end(draws: u64) {
         let f = std::mem::replace(&mut s.cur, FrameRec { frame_start_us: end_us, ..FrameRec::default() });
         s.frame_idx += 1;
         let idx = s.frame_idx;
+        static GANTT_TARGET: OnceLock<u64> = OnceLock::new();
+        let gantt_target = *GANTT_TARGET.get_or_init(|| {
+            std::env::var("LARP_GANTT_FRAME")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0)
+        });
+        if gantt_target != 0 && idx == gantt_target {
+            capture_gantt_next();
+        }
         let base = f.frame_start_us;
         let frame_us = end_us.saturating_sub(base);
         if draws < 800 {
@@ -483,7 +493,7 @@ static PARITY_ENABLED: AtomicBool = AtomicBool::new(false);
 static PARITY_INIT: OnceLock<()> = OnceLock::new();
 static PARITY_PATH: OnceLock<String> = OnceLock::new();
 static PARITY_CAPTURED_FRAMES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static PARITY_BUF: Mutex<[Vec<ParityDraw>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
+static PARITY_BUF: Mutex<[Vec<ParityDraw>; 4]> = Mutex::new([Vec::new(), Vec::new(), Vec::new(), Vec::new()]);
 
 thread_local! {
     static TLS_PARITY_ROLE: std::cell::Cell<(u8, u8)> = const { std::cell::Cell::new((0, 0)) };
@@ -541,7 +551,7 @@ pub fn parity_record(mut d: ParityDraw) {
     }
     d.role = role;
     d.marker = marker;
-    let slot = usize::from(role.saturating_sub(1)).min(2);
+    let slot = usize::from(role.saturating_sub(1)).min(3);
     if let Ok(mut buf) = PARITY_BUF.lock() {
         buf[slot].push(d);
     }
@@ -551,15 +561,16 @@ pub fn parity_finish_frame() {
     if !parity_active() {
         return;
     }
-    let (a, b, c) = {
+    let (a, a2, b, c) = {
         let mut buf = PARITY_BUF.lock().unwrap_or_else(|e| e.into_inner());
         (
             std::mem::take(&mut buf[0]),
             std::mem::take(&mut buf[1]),
             std::mem::take(&mut buf[2]),
+            std::mem::take(&mut buf[3]),
         )
     };
-    let total = a.len() + b.len() + c.len();
+    let total = a.len() + a2.len() + b.len() + c.len();
     if total < 200 {
         return;
     }
@@ -574,12 +585,13 @@ pub fn parity_finish_frame() {
         if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
             let _ = writeln!(
                 f,
-                "=== FRAME {n} total={total} partA={} partB={} partC={} ===",
+                "=== FRAME {n} total={total} s0={} s1={} s2={} s3={} ===",
                 a.len(),
+                a2.len(),
                 b.len(),
                 c.len()
             );
-            for (i, d) in a.iter().chain(b.iter()).chain(c.iter()).enumerate() {
+            for (i, d) in a.iter().chain(a2.iter()).chain(b.iter()).chain(c.iter()).enumerate() {
                 let _ = writeln!(
                     f,
                     "{i:04} role={} m={:#04x} cmp={} rt={} dsv={} vp={}x{} sh={:016x} rmask={:016x} null={} ch={:016x}",
