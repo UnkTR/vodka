@@ -2077,9 +2077,13 @@ larp_p11_at_6d:
 /// once-per-frame `heap_buffers` sweep, runs at `TIME_CRITICAL`, tracks split
 /// roles / parity / profiling cleanly, and feeds the live dynamic EMA LPT table.
 extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> u64 {
-    use windows_sys::Win32::System::Threading::{
-        GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_TIME_CRITICAL,
-    };
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentThread() -> isize;
+        fn GetThreadPriority(thread: isize) -> i32;
+        fn SetThreadPriority(thread: isize, priority: i32) -> i32;
+    }
+    const THREAD_PRIORITY_TIME_CRITICAL: i32 = 15;
     const THREAD_PRIORITY_ERROR_RETURN: i32 = i32::MAX;
     let base = LPT_BASE.load(Ordering::Relaxed);
     // light_kind: 0 = normal, 1 = Part A / A1, 2 = Part B, 3 = Part C, 4 = Lighting unsplit, 5 = Part A2 (4-way)
@@ -2121,6 +2125,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
     let rt_boost = is_rt_bvh && rt_phase_boost_enabled();
     let is_4way = SPLIT_4WAY_ACTIVE_THIS_FRAME.load(Ordering::Acquire);
     let prev_prio = if is_lighting || rt_boost {
+        larp_hle::set_defer_heap_pass(true);
         if rt_boost || (lighting_boost_enabled() && light_kind != 3) {
             // SAFETY: Win32 pseudo-handle for current thread.
             unsafe {
@@ -2242,6 +2247,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 SetThreadPriority(GetCurrentThread(), old);
             }
         }
+        larp_hle::set_defer_heap_pass(false);
     } else if rt_boost {
         if let Some(old) = prev_prio {
             // SAFETY: restore original subrender worker priority.
@@ -2249,6 +2255,7 @@ extern "system" fn lpt_exec_task(task: usize, gctx: usize, async_ctx: usize) -> 
                 SetThreadPriority(GetCurrentThread(), old);
             }
         }
+        larp_hle::set_defer_heap_pass(false);
     } else if p11_kind != 0 {
         if p11_kind == 1 {
             p11_signal_ready();
