@@ -52,7 +52,7 @@ const RECORD: usize = 32;
 /// Variables of these names change nothing a blob's name follows from:
 /// runtime knobs, logging, UI/presentation toggles, stall and crash
 /// diagnostics, and this switch itself.
-const RUNTIME_ONLY: [&str; 44] = [
+const RUNTIME_ONLY: [&str; 76] = [
     "LARP_THIN_PRIORITY",
     "LARP_THIN_CORES",
     "LARP_BG_ECORES",
@@ -97,6 +97,38 @@ const RUNTIME_ONLY: [&str; 44] = [
     "LARP_MMCSS_RELAY",
     "LARP_ALIAS_TILED",
     "LARP_LATEWARP_PATH",
+    "LARP_JOIN_WAKE",
+    "LARP_JOIN_WAKE_MS",
+    "LARP_JOB_FUTEX",
+    "LARP_LIGHTING_SPLIT",
+    "LARP_LIGHTING_SPLIT_3WAY",
+    "LARP_LIGHTING_SPLIT_4WAY",
+    "LARP_LIGHTING_3WAY_SYNC",
+    "LARP_LIGHTING_BOOST",
+    "LARP_LIGHTING_PROF",
+    "LARP_LIGHTING_PARITY",
+    "LARP_P11_SPLIT",
+    "LARP_SUBRENDER_LPT",
+    "LARP_LPT_HOIST_DEP",
+    "LARP_LPT_DYNAMIC_POP",
+    "LARP_RT_PHASE_BOOST",
+    "LARP_TLS_ELIDE",
+    "LARP_TLS_KEEP_INDEX",
+    "LARP_PSO_CACHE",
+    "LARP_CAS_TO_LOCK_ADD",
+    "LARP_DIV4_PATCH",
+    "LARP_FAST_TANF",
+    "LARP_FAST_SCAN_4DA9EC0",
+    "LARP_RT_TRANSIENT_POOL",
+    "LARP_RT_FAST_READ",
+    "LARP_KEPT_FLOOR_MB",
+    "LARP_STREAM_BUDGET_MB",
+    "LARP_ALLOCATOR_TRIM",
+    "LARP_ALLOCATOR_POOL_OPT",
+    "LARP_GANTT_FRAME",
+    "LARP_PARITY_PHASE",
+    "LARP_PHASE_LOG",
+    "LARP_GI_ULTRA_FIX",
 ];
 /// Nor do those with these prefixes.
 const RUNTIME_ONLY_PREFIXES: [&str; 3] = ["LARP_PRELOAD_", "LARP_LOG_", "LARP_FRAME_WARP"];
