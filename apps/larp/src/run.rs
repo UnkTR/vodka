@@ -4,6 +4,9 @@ use anyhow::{Context, Result};
 
 use crate::{Console, Unimplemented};
 
+#[path = "gi_ultra.rs"]
+mod gi_ultra;
+
 pub fn run(
     exe: &Path,
     unimplemented: Unimplemented,
@@ -119,6 +122,9 @@ pub fn run(
         println!("not executing (pass --execute to start the title)");
         return Ok(());
     }
+    // Global illumination ultra's empty reflection ranges made finite (LARP_GI_ULTRA_FIX=0: as shipped).
+    // SAFETY: the verified image is mapped at its base and no title thread has started.
+    unsafe { gi_ultra::install(image.base(), image.info().size_of_image as usize) };
     // Issue #121 / #96: prevent Windows display sleep and screensavers while playing
     // (especially on gamepad / cutscenes where no mouse/keyboard events arrive).
     struct SleepInhibitGuard;
@@ -255,6 +261,8 @@ pub fn run(
     diagnostics();
     // Before any hook: it aims the title's instructions at moved arrays, and a detour's copy of some would not follow.
     crate::subrender::recording_threads(&hash, image.base());
+    // SAFETY: image is mapped and bound, no title code has run yet.
+    unsafe { crate::rage_opt::install(image.base(), image.info()) };
     bvh_builder(&image, &hash)?;
     crate::hooks::constant_uploads(&hash, image.base());
     crate::hooks::fence_wait(&hash, image.base());
@@ -266,9 +274,14 @@ pub fn run(
     larp_hle::mouselook::install_for(&hash, image.base());
     larp_hle::vehicle::install_for(&hash, image.base());
     larp_hle::native_actions::install_for(&hash, image.base());
+    // Task-graph join wake (byte-verified retail build only; LARP_JOIN_WAKE=0 disables).
+    // SAFETY: mapped title image; no title thread runs yet.
+    unsafe { larp_hle::joinwake::install(&hash, image.base()) };
     crate::hooks::render_phases(&hash, image.base());
     crate::hooks::render_phases_create(&hash, image.base());
     crate::hooks::reflex(&hash, image.base());
+    // SysDependency job futex (byte-checked; LARP_JOB_FUTEX=0 disables).
+    crate::hooks::job_futex(image.base());
     crate::hooks::global_tables(&hash, image.base());
     crate::hooks::descriptor_tables(&hash, image.base());
     crate::hooks::wcheap_final(&hash, image.base());

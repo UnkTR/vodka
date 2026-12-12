@@ -364,7 +364,9 @@ fn chosen() -> Option<usize> {
         );
         return None;
     }
-    BACKGROUND_MASK.store(spare_cores(allowed as u64, fast), Relaxed);
+    let bg = spare_cores(allowed as u64, fast);
+    let bg = if bg != 0 { bg } else { spare_cores(allowed as u64, wanted) };
+    BACKGROUND_MASK.store(bg, Relaxed);
     tracing::info!(
         bound = listed(wanted),
         free = listed(allowed as u64),
@@ -751,6 +753,7 @@ mod tests {
         assert_eq!(super::spare_cores(0xffff, 0x0fff), 0xf000);
         assert_eq!(super::spare_cores(0x7fff, 0x0fff), 0);
         assert_eq!(super::spare_cores(0xffff, 0xffff), 0);
+        assert_eq!(super::spare_cores(0xffff_ffff, 0x0000_ffff), 0xffff_0000);
         assert_eq!(super::spare_cores(0xf001, 0x0fff), 0);
     }
 

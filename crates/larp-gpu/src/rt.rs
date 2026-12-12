@@ -645,6 +645,127 @@ fn buffer(size: u64, state: D3D12_RESOURCE_STATES, what: &'static str) -> Option
     }
 }
 
+/// `LARP_RT_TRANSIENT_POOL=0` disables pooling of transient RT UAV buffers.
+#[inline]
+fn rt_transient_pool_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RT_TRANSIENT_POOL").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// `LARP_RT_FAST_READ=0` falls back to `ReadProcessMemory` instead of
+/// VEH-guarded in-place `safecopy::copy_known` in RT/BVH readers.
+#[inline]
+pub(crate) fn rt_fast_read_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_RT_FAST_READ").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Reusable transient UAV buffer pooled across RT recording calls (`LARP_RT_TRANSIENT_POOL`).
+/// Returned to its spare pool on drop (after the GPU list holding it resets).
+struct PooledUav {
+    resource: Option<ID3D12Resource>,
+    gpu: u64,
+    cap: u64,
+    srv_decay: bool,
+    poolable: bool,
+}
+// SAFETY: D3D12 resources are free-threaded; returned to pool only after GPU completion.
+unsafe impl Send for PooledUav {}
+// SAFETY: as above.
+unsafe impl Sync for PooledUav {}
+
+impl PooledUav {
+    #[inline]
+    fn resource(&self) -> &ID3D12Resource {
+        self.resource.as_ref().expect("PooledUav live until drop")
+    }
+}
+
+struct SpareUav {
+    resource: ID3D12Resource,
+    gpu: u64,
+    cap: u64,
+}
+// SAFETY: D3D12 resources are free-threaded; spare buffers are idle.
+unsafe impl Send for SpareUav {}
+
+const TRANSIENT_SPARES_MAX: usize = 32;
+const TRANSIENT_SPARES_MAX_BYTES: u64 = 64 << 20;
+static TRANSIENT_SRV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
+static TRANSIENT_UAV_SPARES: Mutex<(Vec<SpareUav>, u64)> = Mutex::new((Vec::new(), 0));
+
+impl Drop for PooledUav {
+    fn drop(&mut self) {
+        let Some(resource) = self.resource.take() else { return };
+        if !self.poolable {
+            drop(resource);
+            return;
+        }
+        let pool = if self.srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
+        let excess = {
+            let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+            if g.0.len() < TRANSIENT_SPARES_MAX && g.1.saturating_add(self.cap) <= TRANSIENT_SPARES_MAX_BYTES {
+                g.1 += self.cap;
+                g.0.push(SpareUav { resource, gpu: self.gpu, cap: self.cap });
+                None
+            } else {
+                Some(resource)
+            }
+        };
+        drop(excess);
+    }
+}
+
+/// Acquires a transient GPU buffer for RT decoded inputs/instances (`srv_decay = true`,
+/// transitions `UAV -> NON_PIXEL_SHADER_RESOURCE` and decays to `COMMON` after execute)
+/// or build scratch (`srv_decay = false`, remains `UNORDERED_ACCESS`).
+fn take_transient_uav(size: u64, srv_decay: bool, what: &'static str) -> Option<PooledUav> {
+    let need = size.max(256).next_multiple_of(256);
+    if !rt_transient_pool_on() {
+        let res = buffer(need, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, what)?;
+        // SAFETY: live buffer.
+        let gpu = unsafe { res.GetGPUVirtualAddress() };
+        return Some(PooledUav { resource: Some(res), gpu, cap: need, srv_decay, poolable: false });
+    }
+    let max_cap = need.saturating_mul(4).max(256 << 10);
+    let pool = if srv_decay { &TRANSIENT_SRV_SPARES } else { &TRANSIENT_UAV_SPARES };
+    let reused = {
+        let mut g = pool.lock().unwrap_or_else(|e| e.into_inner());
+        let idx = g
+            .0
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.cap >= need && s.cap <= max_cap)
+            .min_by_key(|(_, s)| s.cap)
+            .map(|(i, _)| i);
+        idx.map(|i| {
+            let s = g.0.swap_remove(i);
+            g.1 = g.1.saturating_sub(s.cap);
+            s
+        })
+    };
+    if let Some(s) = reused {
+        return Some(PooledUav { resource: Some(s.resource), gpu: s.gpu, cap: s.cap, srv_decay, poolable: true });
+    }
+    let poolable = need <= (32 << 20);
+    let cap = if poolable { need.next_power_of_two().max(64 << 10) } else { need };
+    let initial = if srv_decay { D3D12_RESOURCE_STATE_COMMON } else { D3D12_RESOURCE_STATE_UNORDERED_ACCESS };
+    let res = buffer(cap, initial, what)?;
+    // SAFETY: live buffer.
+    let gpu = unsafe { res.GetGPUVirtualAddress() };
+    Some(PooledUav { resource: Some(res), gpu, cap, srv_decay, poolable })
+}
+
 // ---- counts ----
 
 static TIER: AtomicU64 = AtomicU64::new(0);
@@ -2190,7 +2311,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
-    if crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>()) {
+    if rt_fast_read_on()
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
         return Some(v);
     }
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
@@ -3396,18 +3519,18 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         })
         .sum();
     let mut passes = false;
-    let mut written: Vec<ID3D12Resource> = Vec::new();
+    let mut written: Vec<PooledUav> = Vec::new();
     let mut instances_prepared = InstanceBatch::default();
     if decoded > 0
-        && let Some(out) = buffer(decoded, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing decoded inputs")
+        && let Some(out) = take_transient_uav(decoded, true, "ray tracing decoded inputs")
     {
         // The decoders can read title shader writes, just like the builds.
         // SAFETY: an open list and a live buffer.
-        let base = unsafe {
+        unsafe {
             // Scoped to the decoded-inputs buffer the passes below write.
-            l.list.ResourceBarrier(&[resource_uav_barrier(&out)]);
-            out.GetGPUVirtualAddress()
-        };
+            l.list.ResourceBarrier(&[resource_uav_barrier(out.resource())]);
+        }
+        let base = out.gpu;
         let mut at = 0u64;
         if jobs.iter().any(|j| !j.decodes.is_empty()) {
             ready.decode.bind(l);
@@ -3476,7 +3599,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             // No room for its instance array: the top level gets no host structure.
             continue;
         };
-        let Some(out) = buffer(u64::from(job.count) * 64, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing instances")
+        let Some(out) = take_transient_uav(u64::from(job.count) * 64, true, "ray tracing instances")
         else {
             continue;
         };
@@ -3493,8 +3616,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         #[cfg(feature = "diagnostics")]
         count_instances(&job.described, &live.table, &live.offsets);
         let array_gpu = ready.copies.gpu + array.at;
-        // SAFETY: a live buffer.
-        let out_gpu = unsafe { out.GetGPUVirtualAddress() };
+        let out_gpu = out.gpu;
         // SAFETY: an open list, live buffers.
         unsafe {
             let constants = [job.count, live.entries, bias, 0];
@@ -3518,7 +3640,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                 // Scoped to this dispatch's writes: the pool instance array, the
                 // instances buffer, and (bound on the first dispatch) the counts.
                 InstanceWait::PriorWork => {
-                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, &out, &ready.counts]))
+                    l.list.ResourceBarrier(&scoped_uav_barriers([&ready.copies._pool, out.resource(), &ready.counts]))
                 }
                 InstanceWait::SameArray => l.list.ResourceBarrier(&[pool_uav_barrier(&ready.copies._pool)]),
             }
@@ -3532,12 +3654,12 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     if !written.is_empty() {
         let barriers: Vec<_> = written
             .iter()
-            .map(|w| transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
+            .map(|w| transition(w.resource(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE))
             .collect();
         // SAFETY: an open list, live buffers in unordered access.
         unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
+        for w in written.drain(..) {
+            l.hold(Box::new(w));
         }
     }
     // The builds.
@@ -3836,7 +3958,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let scratch = if scratch_len == 0 {
         None
     } else {
-        let Some(scratch) = buffer(scratch_len, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, "ray tracing scratch") else {
+        let Some(scratch) = take_transient_uav(scratch_len, false, "ray tracing scratch") else {
             // The structures stay mapped but unbuilt this time: they are taken out.
             let mut m = map();
             for (_, k, _) in &descs {
@@ -3851,15 +3973,14 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         };
         Some(scratch)
     };
-    // SAFETY: a live buffer.
-    let base = scratch.as_ref().map_or(0, |s| unsafe { s.GetGPUVirtualAddress() });
+    let base = scratch.as_ref().map_or(0, |s| s.gpu);
     // If a preparation pass started this batch, it already ordered prior
     // title work. The output transitions above order the decoded build inputs.
     let mut before = Vec::new();
     if !passes {
         // Scoped to the destination resources the builds write (and to the
         // layer's scratch, when it is ours); global only if none is known.
-        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.iter())));
+        before.extend(uav_barriers_or_global(build_resources.iter().chain(scratch.as_ref().map(|s| s.resource()))));
     }
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
@@ -3899,7 +4020,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
                     scratch_size,
                 )
             }) {
-                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref(), title_scratch));
+                l4.ResourceBarrier(&build_barriers(&build_resources, scratch.as_ref().map(|s| s.resource()), title_scratch));
             }
             let info = slot.map(|s| D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_DESC {
                 DestBuffer: post_gpu + 8 * u64::from(s),
@@ -3909,7 +4030,7 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         }
         // Scoped to the built structures (and the layer's scratch, when ours):
         // their writes are what later ray tracing and copies read.
-        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.iter()));
+        let mut after = uav_barriers_or_global(build_resources.iter().chain(scratch.as_ref().map(|s| s.resource())));
         if let Some(p) = &post {
             after.push(transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE));
         }
@@ -3919,8 +4040,8 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         shown_built(l, *dest, resource, *gpu, span, holds);
     }
     give_sizes(l, post.as_ref(), &jobs, &descs);
-    if let Some(scratch) = &scratch {
-        l.keep(scratch);
+    if let Some(scratch) = scratch {
+        l.hold(Box::new(scratch));
     }
     drop(jobs);
     passes

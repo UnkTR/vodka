@@ -12,6 +12,7 @@
 //! then the host if [`HostPolicy`] allows that DLL, then `Missing`.
 
 pub mod firstperson;
+pub mod joinwake;
 mod host;
 pub mod modules;
 pub mod mouselook;
@@ -102,3 +103,5 @@ impl ImportResolver for HleResolver {
         }
     }
 }
+
+pub use larp_gpu::set_defer_heap_pass;

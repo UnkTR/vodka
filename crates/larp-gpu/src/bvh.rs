@@ -40,7 +40,9 @@ fn read<T: Copy + Default>(at: u64) -> Option<T> {
     }
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes; `copy_known` is VEH-guarded.
-    if crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>()) {
+    if crate::rt::rt_fast_read_on()
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
         return Some(v);
     }
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
@@ -69,7 +71,11 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     let indices = triangles + 4 * u64::from(d1);
     let mut furthest = 0u64;
     let mut records = vec![0u8; (blocks.min(4096) * 16) as usize];
-    if !records.is_empty() && crate::host::read_into((ib + 12) as *const u8, &mut records) {
+    let read_records = !records.is_empty()
+        && ((crate::rt::rt_fast_read_on()
+            && crate::safecopy::copy_known((ib + 12) as *const u8, records.as_mut_ptr(), records.len()))
+            || crate::host::read_into((ib + 12) as *const u8, &mut records));
+    if read_records {
         for r in records.chunks_exact(16) {
             let x = u32::from_le_bytes([r[0], r[1], r[2], r[3]]);
             let y = u32::from_le_bytes([r[4], r[5], r[6], r[7]]);

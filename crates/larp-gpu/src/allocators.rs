@@ -61,6 +61,8 @@ struct State {
     /// Leases out: lists recorded from it since its reset whose recording
     /// is not done with.
     leases: u32,
+    /// Lists recorded on this allocator since its last reset (`SPIKE_LISTS`).
+    lists_since_reset: u32,
     /// In a thread's allocators for the frame ([`Taken`]): lists may still
     /// be opened on it.
     taken: bool,
@@ -112,9 +114,53 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 /// Allocators reset, with no list recorded from them, by kind.
 static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// `LARP_ALLOCATOR_TRIM=0` disables 1-by-1 release of peak-spiked / excess
+/// command allocators (default ON: frees permanently inflated NVIDIA UMD
+/// commit after heavy loading frames).
+fn allocator_trim_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_ALLOCATOR_TRIM").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+const SPIKE_LISTS: u32 = 512;
+const FREE_CAP: usize = 96;
+const SPIKE_LISTS_LEGACY: u32 = 64;
+const FREE_CAP_LEGACY: usize = 24;
+
+/// `LARP_ALLOCATOR_POOL_OPT=0` reverts to legacy `SPIKE_LISTS=64 / FREE_CAP=24`
+/// trim thresholds (default ON: prevents 8-worker per-frame command-allocator
+/// destroy/recreate churn and NVIDIA `WaitForSynchronizationObjectFromCpu` stalls).
+fn allocator_pool_opt_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_ALLOCATOR_POOL_OPT").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse, or
+/// drops it 1-by-1 when it spiked past the threshold or the free pool is full.
 fn free(pooled: Arc<Pooled>) {
+    let opt = allocator_pool_opt_on();
+    let spike_limit = if opt { SPIKE_LISTS } else { SPIKE_LISTS_LEGACY };
+    let free_cap = if opt { FREE_CAP } else { FREE_CAP_LEGACY };
+    let spiked = {
+        let mut s = lock(&pooled);
+        let n = s.lists_since_reset;
+        s.lists_since_reset = 0;
+        n > spike_limit
+    };
+    if allocator_trim_on() && spiked {
+        drop(pooled);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
@@ -122,7 +168,13 @@ fn free(pooled: Arc<Pooled>) {
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
     let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut free_list = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if allocator_trim_on() && free_list[kind].len() >= free_cap {
+        drop(free_list);
+        drop(pooled);
+        return;
+    }
+    free_list[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
@@ -230,6 +282,7 @@ fn claim(pooled: &Pooled, frame: u64) -> bool {
     }
     let mut state = lock(pooled);
     state.leases += 1;
+    state.lists_since_reset = state.lists_since_reset.saturating_add(1);
     if state.frame != frame {
         state.frame = frame;
         COUNTS[USED].fetch_add(1, Relaxed);

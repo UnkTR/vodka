@@ -1,0 +1,150 @@
+name: build-8940hx
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - opt/8940hx-rtx5060
+      - opt/8940hx-rtx5060-v2
+      - opt/8940hx-rtx5060-v3
+      - opt/8940hx-rtx5060-v4
+      - opt/8940hx-rtx5060-v5
+      - opt/8940hx-rtx5060-v6
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".cargo/config.toml"
+      - "crates/**"
+      - "apps/**"
+      - "shaders/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/build-8940hx.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-8940hx-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  build:
+    name: Release build (znver4)
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      CARGO_TARGET_DIR: target
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          rustup default 1.98.1
+          rustc --version
+          cargo --version
+
+      - name: Find DXC
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $found = @()
+          if (Test-Path -LiteralPath $kits) {
+            $found += Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' }
+          }
+          $onPath = Get-Command dxc.exe -ErrorAction SilentlyContinue
+          if ($onPath) { $found += Get-Item -LiteralPath $onPath.Source }
+          if (-not $found) { throw 'dxc.exe not found; install the Windows SDK or set DXC.' }
+          $dxc = $found | Sort-Object FullName -Descending | Select-Object -First 1
+          "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using DXC: $($dxc.FullName)"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+          key: build-znver4
+          cache-on-failure: true
+
+      - name: Build release
+        shell: pwsh
+        run: |
+          # .cargo/config.toml supplies -C target-cpu=znver4 for this target.
+          Remove-Item Env:RUSTFLAGS -ErrorAction SilentlyContinue
+          Remove-Item Env:CARGO_ENCODED_RUSTFLAGS -ErrorAction SilentlyContinue
+          cargo build --release --locked -p larp --target x86_64-pc-windows-msvc
+
+      - name: Stage artifact
+        shell: pwsh
+        run: |
+          $out = 'dist\vodka-8940hx-rtx5060-v6'
+          New-Item -ItemType Directory -Force -Path $out | Out-Null
+          Copy-Item 'target\x86_64-pc-windows-msvc\release\vodka.exe' $out -Force
+          if (Test-Path 'target\x86_64-pc-windows-msvc\release\vodka.pdb') {
+            Copy-Item 'target\x86_64-pc-windows-msvc\release\vodka.pdb' $out -Force
+          }
+          Copy-Item 'target\shader-replace' $out -Recurse -Force
+          Copy-Item 'LICENSE' $out -Force
+          Compress-Archive -Path "$out\*" -DestinationPath 'dist\vodka-8940hx-rtx5060-v6.zip' -Force
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: vodka-8940hx-rtx5060-v6
+          path: dist/vodka-8940hx-rtx5060-v6.zip
+          if-no-files-found: error
+          retention-days: 14
+
+  test:
+    name: Tests (x86-64-v3, runner-safe)
+    runs-on: windows-2022
+    timeout-minutes: 180
+    env:
+      # Do not run znver4 (AVX-512) test binaries on an unknown GitHub runner CPU.
+      RUSTFLAGS: "-C target-cpu=x86-64-v3"
+      CARGO_TARGET_DIR: target-test
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.98.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.98.1 --profile minimal --target x86_64-pc-windows-msvc --component rustfmt --component clippy
+          rustup default 1.98.1
+          rustc --version
+
+      - name: Find DXC
+        shell: pwsh
+        run: |
+          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
+          $found = @()
+          if (Test-Path -LiteralPath $kits) {
+            $found += Get-ChildItem -LiteralPath $kits -Recurse -Filter dxc.exe -File -ErrorAction SilentlyContinue |
+              Where-Object { $_.FullName -match '\\x64\\dxc\.exe$' }
+          }
+          $onPath = Get-Command dxc.exe -ErrorAction SilentlyContinue
+          if ($onPath) { $found += Get-Item -LiteralPath $onPath.Source }
+          if (-not $found) { throw 'dxc.exe not found; install the Windows SDK or set DXC.' }
+          $dxc = $found | Sort-Object FullName -Descending | Select-Object -First 1
+          "DXC=$($dxc.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Host "Using DXC: $($dxc.FullName)"
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target-test"
+          key: test-v3
+          cache-on-failure: true
+
+      - name: Test workspace
+        shell: pwsh
+        run: cargo test --workspace --locked --no-fail-fast --target x86_64-pc-windows-msvc
