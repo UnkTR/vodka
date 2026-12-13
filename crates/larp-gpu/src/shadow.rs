@@ -279,7 +279,7 @@ const CARD_MOST_SMALL: u64 = 384 << 20;
 
 fn card_most_for(adapter_bytes: u64, env_mb: Option<u64>) -> u64 {
     if let Some(mb) = env_mb {
-        return mb.saturating_shl(20);
+        return mb.saturating_mul(1 << 20);
     }
     if adapter_bytes > 0 && adapter_bytes < (10 << 30) {
         CARD_MOST_SMALL

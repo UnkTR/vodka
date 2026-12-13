@@ -2133,7 +2133,7 @@ fn kept_floor(_target: u64) -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(64);
-        mb.saturating_shl(20)
+        mb.saturating_mul(1 << 20)
     })
 }
 
