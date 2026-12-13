@@ -3666,7 +3666,7 @@ mod row_tests {
 
 #[cfg(test)]
 mod kept_limit_tests {
-    use super::{compaction_pressure, kept_limit};
+    use super::{compaction_pressure, kept_limit, kept_limit_for};
 
     #[test]
     fn heap_scans_require_pressure_or_an_explicit_override() {
@@ -3682,7 +3682,9 @@ mod kept_limit_tests {
     #[test]
     fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
         assert_eq!(kept_limit(0, None), 128 << 20);
-        assert_eq!(kept_limit(7680 << 20, None), 320 << 20);
+        assert_eq!(kept_limit_for(7680 << 20, None, true), 128 << 20);
+        assert_eq!(kept_limit_for(7680 << 20, None, false), 160 << 20);
+        assert_eq!(kept_limit(9 << 30, None), (9u64 << 30) / 24);
         assert_eq!(kept_limit(u64::MAX, None), 512 << 20);
         assert_eq!(kept_limit(7680 << 20, Some(0)), 0);
         assert_eq!(kept_limit(7680 << 20, Some(1024 << 20)), 1024 << 20);
@@ -3740,14 +3742,5 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
-    }
-
-    #[test]
-    fn kept_limit_for_scales_by_console_and_honors_cap() {
-        const MIB: u64 = 1 << 20;
-        assert_eq!(super::super::kept_limit_for(6908 * MIB, None, true), 128 * MIB);
-        assert_eq!(super::super::kept_limit_for(6908 * MIB, None, false), 160 * MIB);
-        assert_eq!(super::super::kept_limit_for(12 << 30, None, true), 512 * MIB);
-        assert_eq!(super::super::kept_limit_for(6908 * MIB, Some(96 * MIB), true), 96 * MIB);
     }
 }
