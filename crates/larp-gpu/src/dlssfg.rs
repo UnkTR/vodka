@@ -281,6 +281,11 @@ pub(crate) fn asked_xess_multiplier() -> u32 {
     if (1..=3).contains(&generated) { generated + 1 } else { 0 }
 }
 
+/// Whether NVIDIA DLSS Frame Generation (non-XeSS) is requested via `settings.ini`.
+pub(crate) fn asked_dlss_fg() -> bool {
+    ASKED.load(Relaxed) > 0 && ASKED_GENERATOR.load(Relaxed) != 3
+}
+
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {

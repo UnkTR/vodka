@@ -1847,12 +1847,41 @@ impl HostUse {
     }
 }
 
+fn should_init_streamline(adapter_bytes: u64, asked_dlss_fg: bool, env_override: Option<&str>) -> bool {
+    match env_override.map(str::trim).map(str::to_ascii_lowercase).as_deref() {
+        Some("0" | "false" | "off" | "no") => return false,
+        Some("1" | "true" | "on" | "yes") => return true,
+        _ => {}
+    }
+    if adapter_bytes > 0 && adapter_bytes < (10 << 30) {
+        return asked_dlss_fg;
+    }
+    true
+}
+
+#[inline]
+fn is_rtx50_blackwell(device_id: u32) -> bool {
+    (0x2B00..=0x2FFF).contains(&device_id)
+}
+
 #[test]
 fn only_gameplay_without_xess_fg_loads_streamline() {
     assert!(HostUse::Gameplay.needs_streamline(false));
     assert!(!HostUse::Gameplay.needs_streamline(true));
     assert!(!HostUse::ShaderPreparation.needs_streamline(false));
     assert!(!HostUse::ShaderPreparation.needs_streamline(true));
+}
+
+#[test]
+fn small_vram_skips_streamline_unless_dlss_fg_or_overridden() {
+    const GIB: u64 = 1 << 30;
+    assert!(!should_init_streamline(7899 << 20, false, None));
+    assert!(should_init_streamline(7899 << 20, true, None));
+    assert!(should_init_streamline(7899 << 20, false, Some("1")));
+    assert!(!should_init_streamline(16 * GIB, true, Some("0")));
+    assert!(should_init_streamline(16 * GIB, false, None));
+    assert!(is_rtx50_blackwell(0x2d19));
+    assert!(!is_rtx50_blackwell(0x2800));
 }
 
 /// Offline commands own their process. Select the same device before probing
@@ -1922,7 +1951,7 @@ fn select_device(usage: HostUse) -> windows::core::Result<SelectedDevice> {
 
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
-        match checked_device(&adapter, desc.VendorId, usage) {
+        match checked_device(&adapter, desc.VendorId, desc.DeviceId, usage) {
             Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
             Err(error) => {
                 tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, %error, "host device: skipping unsupported adapter");
@@ -1964,6 +1993,7 @@ fn hybrid_adapter_selection_prefers_discrete_and_preserves_dxgi_order() {
 fn checked_device(
     adapter: &IDXGIAdapter1,
     vendor: u32,
+    device_id: u32,
     usage: HostUse,
 ) -> windows::core::Result<(ID3D12Device, bool)> {
     if vendor == 0x10de {
@@ -1971,7 +2001,9 @@ fn checked_device(
         static PREPARE: std::sync::Once = std::sync::Once::new();
         PREPARE.call_once(|| {
             if usage == HostUse::Gameplay {
-                crate::streamline::load_mfg_unlocker();
+                if crate::dlssfg::asked_dlss_fg() && !is_rtx50_blackwell(device_id) {
+                    crate::streamline::load_mfg_unlocker();
+                }
                 crate::streamline::load_dlss_int8();
             }
             #[cfg(feature = "aftermath")]
@@ -2169,7 +2201,19 @@ fn create(usage: HostUse) -> windows::core::Result<Host> {
         );
         if nvidia {
             if usage.needs_streamline(crate::xefg::on()) {
-                crate::streamline::init(&device);
+                let env_sl = std::env::var("LARP_STREAMLINE").ok();
+                if should_init_streamline(
+                    desc.DedicatedVideoMemory as u64,
+                    crate::dlssfg::asked_dlss_fg(),
+                    env_sl.as_deref(),
+                ) {
+                    crate::streamline::init(&device);
+                } else {
+                    tracing::info!(
+                        vram_mib = desc.DedicatedVideoMemory >> 20,
+                        "Streamline: skipped on <10 GiB VRAM (frame_generation = off); native DXGI, native DLSS and native NVAPI Reflex active (set LARP_STREAMLINE=1 to force)"
+                    );
+                }
             }
             #[cfg(feature = "aftermath")]
             crate::aftermath::initialize(&device);

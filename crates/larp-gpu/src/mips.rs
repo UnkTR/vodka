@@ -230,7 +230,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -2229,6 +2229,8 @@ const COMPACT_MOST_REFUSED: u32 = 4;
 /// Since the start: textures moved and their bytes, kept ones dropped from
 /// sparse heaps, moves refused.
 static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static COMPACT_REFUSAL_STREAK: AtomicU32 = AtomicU32::new(0);
+static COMPACT_SKIP_UNTIL: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the compaction runs ([`compact`]): on, unless
 /// `LARP_COMPACT_TEXTURES=0`.
@@ -2273,6 +2275,9 @@ fn check_compaction() {
             .is_ok_and(|v| v.trim().eq_ignore_ascii_case("always"))
     });
     let figures = crate::cardmem::figures().map(|f| (f.used, f.target()));
+    if !always && crate::frame::current() < COMPACT_SKIP_UNTIL.load(Relaxed) {
+        return;
+    }
     let Some(card_over) = compaction_pressure(figures, always) else { return };
     let Some([_, pooled, all, taken_all]) = crate::texheap::block_usage() else { return };
     let taken = taken_all.saturating_sub(all.saturating_sub(pooled));
@@ -2382,6 +2387,14 @@ fn compact(m: &mut Mips, sparse: &[u64]) {
     }
     COMPACTED[0].fetch_add(moved as u64, Relaxed);
     COMPACTED[1].fetch_add(bytes, Relaxed);
+    if moved == 0 && dropped == 0 && refused >= COMPACT_MOST_REFUSED {
+        if COMPACT_REFUSAL_STREAK.fetch_add(1, Relaxed) + 1 >= 2 {
+            COMPACT_SKIP_UNTIL.store(frame.saturating_add(4), Relaxed);
+        }
+    } else {
+        COMPACT_REFUSAL_STREAK.store(0, Relaxed);
+        COMPACT_SKIP_UNTIL.store(0, Relaxed);
+    }
 }
 
 /// The compaction since the start (the budget's line, `crate::cardmem`):

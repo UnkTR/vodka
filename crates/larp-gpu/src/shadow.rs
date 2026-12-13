@@ -273,9 +273,9 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
-/// Default `Copies` pool cap on `< 10 GiB` VRAM cards (e.g. 8 GB GPUs): 384 MiB
-/// saves ~640 MiB VRAM vs 1024 MiB, overflowing cleanly into host RAM via fallback.
-const CARD_MOST_SMALL: u64 = 384 << 20;
+/// Default `Copies` pool cap on `< 10 GiB` VRAM cards (e.g. 8 GB GPUs): 192 MiB
+/// primary (~384 MiB with "before" twins), overflowing cleanly into host RAM via fallback.
+const CARD_MOST_SMALL: u64 = 192 << 20;
 
 fn card_most_for(adapter_bytes: u64, env_mb: Option<u64>) -> u64 {
     if let Some(mb) = env_mb {
@@ -404,6 +404,38 @@ fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
 /// A window is mapped while the bytes are under this number and the card
 /// has room by the layer's budget, as for title buffers (`card_for`).
 const WINDOW_MAPPED_MOST: u64 = 4096 << 20;
+const WINDOW_MAPPED_MOST_SMALL: u64 = 192 << 20;
+
+fn window_mapped_most_for(adapter_bytes: u64, env_mb: Option<u64>) -> u64 {
+    if let Some(mb) = env_mb {
+        return mb.saturating_mul(1 << 20);
+    }
+    if adapter_bytes > 0 && adapter_bytes < (10 << 30) {
+        WINDOW_MAPPED_MOST_SMALL
+    } else {
+        WINDOW_MAPPED_MOST
+    }
+}
+
+fn window_mapped_most(host: &crate::host::Host) -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let env_mb = std::env::var("LARP_WINDOW_MAPPED_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let adapter_bytes = host.adapter_memory();
+        let cap = window_mapped_most_for(adapter_bytes, env_mb);
+        if cap < WINDOW_MAPPED_MOST {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                vram_mb = adapter_bytes >> 20,
+                source = if env_mb.is_some() { "LARP_WINDOW_MAPPED_MB" } else { "auto (<10 GiB VRAM)" },
+                "copies pool: mapped window cap set"
+            );
+        }
+        cap
+    })
+}
 
 /// Mapped windows ([`WINDOW_MAPPED_MOST`]): bytes alive, windows made,
 /// windows left in the PC's memory for room, and declarations of shader
@@ -466,8 +498,9 @@ pub(crate) fn race(kind: usize, what: impl FnOnce() -> String) {
 /// window, if it is to be there ([`WINDOW_MAPPED_MOST`]).
 fn window_mapped_for(size: u64, spilled: &mut bool) -> Option<(ID3D12Resource, *mut u8)> {
     let host = host()?;
+    let most = window_mapped_most(host);
     let room = crate::cardmem::may_place(size);
-    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > WINDOW_MAPPED_MOST {
+    if !room || MAPPED[0].fetch_add(size, Ordering::Relaxed) + size > most {
         if room {
             MAPPED[0].fetch_sub(size, Ordering::Relaxed);
         }
@@ -2089,7 +2122,12 @@ pub(crate) fn let_go_idle() {
         if map.is_empty() {
             return;
         }
-        let idle_ms = crate::host::ram_idle_ms(available);
+        let vram_idle_ms = match crate::cardmem::figures() {
+            Some(f) if f.budget < (10 << 30) && f.used > f.target() => 500,
+            Some(f) if f.budget < (10 << 30) && f.used > (f.budget / 4) * 3 => 1_500,
+            _ => u64::MAX,
+        };
+        let idle_ms = crate::host::ram_idle_ms(available).min(vram_idle_ms);
         let idle: Vec<(u64, u64)> = map
             .iter()
             .filter(|(_, s)| {
@@ -5896,7 +5934,8 @@ fn window_mirror(start: u64, len: u64, card_only: bool) -> Option<Shadow> {
 pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let (start, len) = copy.span();
     let replacement = if copy.window {
-        if MAPPED[0].load(Ordering::Relaxed) + bytes > WINDOW_MAPPED_MOST {
+        let most = host().map_or(WINDOW_MAPPED_MOST, window_mapped_most);
+        if MAPPED[0].load(Ordering::Relaxed) + bytes > most {
             return false;
         }
         window_mirror(start, len, true)
@@ -6929,11 +6968,20 @@ mod wide_chunk_tests {
 
     #[test]
     fn card_most_for_caps_small_vram_and_honors_override() {
-        assert_eq!(super::card_most_for(7899 << 20, None), 384 << 20);
-        assert_eq!(super::card_most_for(8 << 30, None), 384 << 20);
+        assert_eq!(super::card_most_for(7899 << 20, None), 192 << 20);
+        assert_eq!(super::card_most_for(8 << 30, None), 192 << 20);
         assert_eq!(super::card_most_for(12 << 30, None), 1024 << 20);
         assert_eq!(super::card_most_for(0, None), 1024 << 20);
         assert_eq!(super::card_most_for(8 << 30, Some(512)), 512 << 20);
         assert_eq!(super::card_most_for(16 << 30, Some(256)), 256 << 20);
+    }
+
+    #[test]
+    fn window_mapped_most_for_caps_small_vram_and_honors_override() {
+        assert_eq!(super::window_mapped_most_for(7899 << 20, None), 192 << 20);
+        assert_eq!(super::window_mapped_most_for(8 << 30, None), 192 << 20);
+        assert_eq!(super::window_mapped_most_for(12 << 30, None), 4096 << 20);
+        assert_eq!(super::window_mapped_most_for(0, None), 4096 << 20);
+        assert_eq!(super::window_mapped_most_for(8 << 30, Some(256)), 256 << 20);
     }
 }
