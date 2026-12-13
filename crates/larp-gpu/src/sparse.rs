@@ -77,17 +77,6 @@ const TILE: u64 = D3D12_TILED_RESOURCE_TILE_SIZE_IN_BYTES as u64;
 
 /// How long a mapped chunk stands with no user before it is unmapped, in microseconds.
 const IDLE_US: u64 = 2_000_000;
-/// Shortened idle timeout on `< 10 GiB` VRAM cards under pressure.
-const IDLE_PRESSURE_US: u64 = 250_000;
-
-fn idle_us_for(figures: Option<(u64, u64, u64)>) -> u64 {
-    match figures {
-        Some((used, target, budget)) if budget < (10 << 30) && (used > target || used > (budget / 4) * 3) => {
-            IDLE_PRESSURE_US
-        }
-        _ => IDLE_US,
-    }
-}
 
 /// What a buffer is for, for the counts.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -481,7 +470,6 @@ pub(crate) fn send(host: &crate::host::Host) {
     let mut idle_geometry = false;
     let mut back: Vec<crate::heaps::Tiles> = Vec::new();
     let mut ended: Vec<ID3D12Resource> = Vec::new();
-    let idle_us = idle_us_for(crate::cardmem::figures().map(|f| (f.used, f.target(), f.budget)));
     {
         let mut r = registry();
         let Registry { buffers, to_map, idle, dead, .. } = &mut *r;
@@ -504,7 +492,7 @@ pub(crate) fn send(host: &crate::host::Host) {
             MAPS[e.class as usize].fetch_add(1, Ordering::Relaxed);
         }
         while let Some(&(at, id, c)) = idle.front() {
-            if at + idle_us > now {
+            if at + IDLE_US > now {
                 break;
             }
             idle.pop_front();
@@ -538,7 +526,7 @@ pub(crate) fn send(host: &crate::host::Host) {
         }
         URGENT.store(!to_map.is_empty() || !dead.is_empty(), Ordering::Release);
         NEXT_IDLE_US.store(
-            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(idle_us)),
+            idle.front().map_or(u64::MAX, |&(at, _, _)| at.saturating_add(IDLE_US)),
             Ordering::Release,
         );
     }
@@ -667,19 +655,7 @@ pub(crate) fn counts(class: Class) -> Counts {
 
 #[cfg(test)]
 mod tests {
-    use super::{IDLE_PRESSURE_US, IDLE_US, TileRun, coalesce_runs, idle_us_for};
-
-    #[test]
-    fn sparse_idle_us_tightens_under_small_vram_pressure() {
-        const GIB: u64 = 1 << 30;
-        let budget = 7 * GIB;
-        let target = budget - (256 << 20);
-        assert_eq!(idle_us_for(None), IDLE_US);
-        assert_eq!(idle_us_for(Some((4 * GIB, target, budget))), IDLE_US);
-        assert_eq!(idle_us_for(Some((6 * GIB, target, budget))), IDLE_PRESSURE_US);
-        assert_eq!(idle_us_for(Some((target + 1, target, budget))), IDLE_PRESSURE_US);
-        assert_eq!(idle_us_for(Some((14 * GIB, 14 * GIB, 16 * GIB))), IDLE_US);
-    }
+    use super::{TileRun, coalesce_runs};
 
     #[test]
     fn coalesce_contiguous_mapped_and_null_runs() {

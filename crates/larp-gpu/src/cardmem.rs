@@ -558,7 +558,7 @@ const UPSCALER_ROOM: u64 = 512 << 20;
 /// past it is placed in the PC's memory, which costs reads over the bus;
 /// past the budget the system pages and the device is removed.
 fn placement_cap(budget: u64, upscaler: bool) -> u64 {
-    let cap = if budget < SHARE_UNDER { budget / 20 * 11 } else { budget / 10 * 8 };
+    let cap = budget / 10 * 8;
     if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
 }
 
@@ -705,12 +705,12 @@ mod tests {
     fn an_eight_gb_card_keeps_room_for_the_upscaler_and_frame_generation() {
         let plain = placement_cap(EIGHT_GB_BUDGET, false);
         let upscaled = placement_cap(EIGHT_GB_BUDGET, true);
-        assert_eq!(plain, EIGHT_GB_BUDGET / 20 * 11, "with neither on, capped to 55% on <10 GiB");
+        assert_eq!(plain, EIGHT_GB_BUDGET / 10 * 8, "with neither on, as before");
         assert_eq!(plain - upscaled, UPSCALER_ROOM);
-        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 3 * GIB };
-        assert_eq!(placement_room_since(f, 0, true), upscaled - 3 * GIB);
-        assert_eq!(placement_room_since(f, 0, false), plain - 3 * GIB);
-        // A placement that fits under 55% but eats the upscaler's room is refused.
+        let f = Figures { budget: EIGHT_GB_BUDGET, system: EIGHT_GB_BUDGET, used: 4 * GIB };
+        assert_eq!(placement_room_since(f, 0, true), upscaled - 4 * GIB);
+        assert_eq!(placement_room_since(f, 0, false), plain - 4 * GIB);
+        // A placement that fits under four fifths but eats the upscaler's room is refused.
         let f = Figures { used: upscaled, ..f };
         assert_eq!(placement_room_since(f, 0, true), 0);
         assert!(placement_room_since(f, 0, false) >= UPSCALER_ROOM);
