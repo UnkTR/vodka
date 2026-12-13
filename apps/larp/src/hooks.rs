@@ -2151,6 +2151,86 @@ static SETTINGS_UPDATE: AtomicUsize = AtomicUsize::new(0);
 /// `frame_settings_mgr_needs_update` as it was.
 static SETTINGS_ASK: AtomicUsize = AtomicUsize::new(0);
 
+static BVH_CLAMP_BASE: AtomicUsize = AtomicUsize::new(0);
+static BVH_CLAMP_READY: AtomicBool = AtomicBool::new(false);
+
+fn bvh_dist_clamp_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_BVH_DIST_CLAMP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false" | "no" | "OFF" | "FALSE" | "NO")
+        )
+    })
+}
+
+/// AMER `StockSafe` zero-visual-loss clamp: caps unreachable BVH distances
+/// (`1200.0f` / `400.0f` / `500.0f` -> `300.0f`, still 2x above `150m` max RT
+/// reflections) without touching any `<= 160m` distances, LODs, or RT/GI quality.
+fn apply_runtime_bvh_clamp(trigger: &str) {
+    if !bvh_dist_clamp_on() {
+        BVH_CLAMP_READY.store(true, Ordering::Release);
+        return;
+    }
+    let base = BVH_CLAMP_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    const WANT_BVH_MAX: f32 = 300.0;
+    let mut bvh_max_ok = false;
+    let mut bvh_struct_ok = false;
+    let mut bvh_mirror_ok = false;
+    // SAFETY: verified exact Xbox Series 1.0.2.1 build `.data` globals (`0x146ADE5B0`,
+    // `0x148527DC8`), guarded on `MASTER_HASH`.
+    unsafe {
+        let bvh_max_ptr = (base + 0x6AD_E5B0) as *mut f32;
+        let bvh_cur = bvh_max_ptr.read_unaligned();
+        if (301.0..=2500.0).contains(&bvh_cur) {
+            bvh_max_ptr.write_unaligned(WANT_BVH_MAX);
+            bvh_max_ok = true;
+        } else if (bvh_cur - WANT_BVH_MAX).abs() < 1.0 {
+            bvh_max_ok = true;
+        }
+        let bvh_mgr = ((base + 0x852_7DC8) as *const usize).read_unaligned();
+        if bvh_mgr >= 0x10000 {
+            let cfg = bvh_mgr + 0x140;
+            for off in [0x40usize, 0x78, 0x11C] {
+                let ptr = (cfg + off) as *mut f32;
+                let v = ptr.read_unaligned();
+                if (300.5..=2000.0).contains(&v) {
+                    ptr.write_unaligned(WANT_BVH_MAX);
+                    bvh_struct_ok = true;
+                } else if (v - WANT_BVH_MAX).abs() < 0.5 {
+                    bvh_struct_ok = true;
+                }
+            }
+            let f_f4_ptr = (cfg + 0xF4) as *mut f32;
+            let f_f4 = f_f4_ptr.read_unaligned();
+            if (300.5..=2000.0).contains(&f_f4) {
+                f_f4_ptr.write_unaligned(WANT_BVH_MAX);
+                bvh_mirror_ok = true;
+            } else if (f_f4 - WANT_BVH_MAX).abs() < 1.0 {
+                bvh_mirror_ok = true;
+            }
+            if bvh_struct_ok || bvh_mirror_ok {
+                BVH_CLAMP_READY.store(true, Ordering::Release);
+            }
+        }
+    }
+    if bvh_max_ok || bvh_struct_ok || bvh_mirror_ok {
+        static LOGGED: std::sync::Once = std::sync::Once::new();
+        LOGGED.call_once(|| {
+            tracing::info!(
+                trigger,
+                bvh_max_ok,
+                bvh_struct_ok,
+                bvh_mirror_ok,
+                "hook: unreachable >300m BVH distance clamp active (LARP_BVH_DIST_CLAMP=1)"
+            );
+        });
+    }
+}
+
 /// In place of `frame_settings_mgr_apply(manager, settings, flag)`: the
 /// layer's settings go into the block (`larp_hle::settings`), then the
 /// function applies it. Every reader of the settings reads them from the
@@ -2162,7 +2242,10 @@ extern "system" fn settings_applied(manager: usize, settings: usize, flag: u32) 
     // SAFETY: the function as it was, with its own arguments.
     let original: extern "system" fn(usize, usize, u32) -> u64 =
         unsafe { std::mem::transmute(SETTINGS_APPLY.load(Ordering::Acquire)) };
-    original(manager, settings, flag)
+    let ret = original(manager, settings, flag);
+    BVH_CLAMP_READY.store(false, Ordering::Release);
+    apply_runtime_bvh_clamp("settings_applied");
+    ret
 }
 
 /// In place of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -2183,6 +2266,9 @@ extern "system" fn settings_updated(manager: usize) -> u64 {
 /// (`larp_hle::settings::asking`), then the condition answers with what
 /// the set left pending. One argument in rcx; `al` returned.
 extern "system" fn settings_asked(manager: usize) -> u64 {
+    if !BVH_CLAMP_READY.load(Ordering::Acquire) {
+        apply_runtime_bvh_clamp("settings_asked");
+    }
     // SAFETY: the title's settings manager, at the entry of its update's
     // condition.
     unsafe { larp_hle::settings::asking(manager) };
@@ -2265,6 +2351,10 @@ pub fn rain_height_range(blake3_hex: &str, base: usize) {
 /// at its own points. Call before the title runs, after the settings are
 /// loaded.
 pub fn settings(blake3_hex: &str, base: usize) {
+    const MASTER_HASH: &str = "b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93";
+    if blake3_hex == MASTER_HASH {
+        BVH_CLAMP_BASE.store(base, Ordering::Release);
+    }
     let Some(m) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.settings.as_ref()) else {
         tracing::warn!("hook: none for this build (frame_settings_mgr_apply): the title's settings are not changed");
         return;
@@ -3083,4 +3173,137 @@ mod backbuffer_budget_tests {
             }
         }
     }
+}
+
+// ---- LarpCeption port: SysDependency futex ----
+
+static SYSDEP_BASE: AtomicUsize = AtomicUsize::new(0);
+static ORIG_SYSDEP_WAKE: AtomicUsize = AtomicUsize::new(0);
+
+#[link(name = "api-ms-win-core-synch-l1-2-0", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn WaitOnAddress(
+        address: *const std::ffi::c_void,
+        compare_address: *const std::ffi::c_void,
+        address_size: usize,
+        dw_milliseconds: u32,
+    ) -> i32;
+    fn WakeByAddressSingle(address: *const std::ffi::c_void);
+}
+
+fn job_futex_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        !matches!(
+            std::env::var("LARP_JOB_FUTEX").ok().as_deref().map(str::trim),
+            Some("0" | "false" | "off" | "no")
+        )
+    })
+}
+
+/// Replaces `GAME+0x4da4240` (`SysDependency::WakeWorkers(pool, count)`) with
+/// user-space `WakeByAddressSingle` on `[slot + 0x10]` (zero ring-0 syscall
+/// when a worker is spinning or waking).
+extern "system" fn sysdep_wake_workers(pool: usize, mut count: i32) {
+    if !job_futex_enabled() || pool == 0 {
+        let orig: extern "system" fn(usize, i32) =
+            unsafe { std::mem::transmute(ORIG_SYSDEP_WAKE.load(Ordering::Acquire)) };
+        orig(pool, count);
+        return;
+    }
+    // SAFETY: `pool` is the engine's `SysDependency` worker pool struct.
+    unsafe {
+        let n = ((pool + 0x14) as *const u32).read() as usize;
+        if n == 0 {
+            return;
+        }
+        let slots = (pool as *const usize).read();
+        if slots == 0 {
+            return;
+        }
+        if count > n as i32 {
+            count = n as i32;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            count -= awake.load(Ordering::Acquire) as i32;
+        }
+        if count <= 0 {
+            return;
+        }
+        for i in 0..n {
+            let awake = &*((slots + i * 0x40 + 0x10) as *const std::sync::atomic::AtomicU32);
+            if awake.load(Ordering::Relaxed) == 0
+                && awake
+                    .compare_exchange(0, 1, Ordering::SeqCst, Ordering::Relaxed)
+                    .is_ok()
+            {
+                WakeByAddressSingle((awake as *const std::sync::atomic::AtomicU32).cast());
+                count -= 1;
+                if count <= 0 {
+                    break;
+                }
+            }
+        }
+    }
+}
+
+/// Replaces `0x221c3b9: mov rcx, [rsi+0x18]; call 0x1784d0` (`WaitForSingleObject`)
+/// in `SysDependency` worker sleep with a short user-space spin + `WaitOnAddress`.
+extern "system" fn sysdep_worker_wait(slot: usize) {
+    if !job_futex_enabled() {
+        let base = SYSDEP_BASE.load(Ordering::Relaxed);
+        unsafe {
+            let ev = ((slot + 0x18) as *const usize).read();
+            let wait_fn: extern "system" fn(usize) = std::mem::transmute(base + 0x17_84D0);
+            wait_fn(ev);
+        }
+        return;
+    }
+    unsafe {
+        let awake = &*((slot + 0x10) as *const std::sync::atomic::AtomicU32);
+        for _ in 0..16 {
+            if awake.load(Ordering::Acquire) != 0 {
+                return;
+            }
+            std::hint::spin_loop();
+        }
+        let zero: u32 = 0;
+        let _ = WaitOnAddress(
+            (awake as *const std::sync::atomic::AtomicU32).cast(),
+            (&zero as *const u32).cast(),
+            4,
+            50,
+        );
+    }
+}
+
+/// LarpCeption port: `LARP_JOB_FUTEX` (default on; `0` off). The title's
+/// `SysDependency` worker wake and sleep in user space (`WakeByAddressSingle` /
+/// `WaitOnAddress`) instead of events. Both places are byte-checked first.
+pub fn job_futex(base: usize) {
+    SYSDEP_BASE.store(base, Ordering::Release);
+    const WAKE_ENTRY: &[u8] = &[
+        0x41, 0x56, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x8B, 0x71, 0x14, 0x48, 0x85, 0xF6,
+    ];
+    const WAIT_OLD: &[u8] = &[0x48, 0x8B, 0x4E, 0x18, 0xE8, 0x0E, 0xC1, 0xF5, 0xFD];
+    let mut stub = vec![0x48, 0x89, 0xF1, 0xFF, 0x25, 0, 0, 0, 0];
+    stub.extend((sysdep_worker_wait as *const () as usize as u64).to_le_bytes());
+    unsafe {
+        if let Err(e) = larp_loader::detour(
+            base + 0x4DA_4240,
+            WAKE_ENTRY,
+            &[],
+            sysdep_wake_workers as *const () as usize,
+            &ORIG_SYSDEP_WAKE,
+        ) {
+            tracing::warn!("SysDependency futex: wake detour not placed: {e}");
+            return;
+        }
+        if let Err(e) = larp_loader::call_stub(base + 0x221_C3B9, WAIT_OLD, &stub) {
+            tracing::warn!("SysDependency futex: wait stub not placed: {e}");
+            return;
+        }
+    }
+    tracing::info!("SysDependency futex: installed (enabled={})", job_futex_enabled());
 }

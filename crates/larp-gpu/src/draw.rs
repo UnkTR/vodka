@@ -4681,6 +4681,11 @@ impl State {
         static FRAME: AtomicU64 = AtomicU64::new(0);
         static WHOLE_PASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let frame = crate::frame::current();
+        // LarpCeption port (lighting split): a lighting worker's list does not run
+        // the pass itself when the previous frame's has run; another list runs it.
+        if DEFER_HEAP_PASS.with(|d| d.get()) && FRAME.load(Ordering::Acquire) >= frame.max(1) {
+            return Some(gpu);
+        }
         let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
@@ -7933,6 +7938,41 @@ impl State {
     /// record count at `count` if the title gives one: the GPU reads them
     /// from the buffer's host copy, where earlier dispatches may have
     /// written them. False if it cannot run on the host.
+    /// The water reflections' temporal resolve (`sr_denoising` `CS_TemporalResolve2_Water`,
+    /// `9a33a94e`) at full resolution (GI Ultra) dispatches from an empty record at +64
+    /// instead of the full-resolution record 64 bytes earlier. Returns 64 when the traced
+    /// reflection (`s1+104`) is as wide as what it writes (`s1+128`), else 0.
+    fn sr_water_resolve_back(&self, p: &HostPipeline) -> u64 {
+        const RESOLVE: &str = "9a33a94e28209a2f";
+        let Some(stage) = p.stages.first() else { return 0 };
+        if !stage.shader.hash.eq_ignore_ascii_case(RESOLVE) {
+            return 0;
+        }
+        let t = stage.translated();
+        let width = |offset: u32| -> Option<u64> {
+            let u = t.used.iter().find(|u| u.root == RootType::Table && u.slot == 1 && u.table_offset_dwords == offset)?;
+            let Some(Root::Table(table)) = self.roots_ref(true).get(usize::from(u.slot)) else {
+                return None;
+            };
+            match crate::descriptor::view(table + u64::from(offset) * 4)? {
+                View::Shader(r, _) | View::Unordered(r, ..) => {
+                    crate::resource::host_copy(r as This).map(|t| u64::from(t.shape()[0]))
+                }
+                _ => None,
+            }
+        };
+        match (width(104), width(128)) {
+            (Some(traced), Some(written)) if traced == written => {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                SAID.call_once(|| {
+                    tracing::info!("water reflections: the temporal resolve at full resolution dispatched from its full-resolution record (64 bytes back)");
+                });
+                64
+            }
+            _ => 0,
+        }
+    }
+
     pub(crate) fn execute_indirect(
         &mut self,
         list: &HostList,
@@ -8016,6 +8056,11 @@ impl State {
                 }
             },
             None => None,
+        };
+        let arguments = if kind == DISPATCH && max == 1 && count.is_none() {
+            arguments.wrapping_sub(self.sr_water_resolve_back(p))
+        } else {
+            arguments
         };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
@@ -9632,4 +9677,15 @@ mod lasts_tests {
         assert_eq!(pool.len(), 0);
         assert_eq!(pool.bytes(), 0);
     }
+}
+
+thread_local! {
+    static DEFER_HEAP_PASS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// LarpCeption port: set while a subrender lighting worker records (`apps/larp`
+/// `subrender`'s lighting split), so its lists leave the once-a-frame heap
+/// buffer pass to another list when the previous frame's has run.
+pub fn set_defer_heap_pass(defer: bool) {
+    DEFER_HEAP_PASS.with(|d| d.set(defer));
 }

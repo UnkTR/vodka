@@ -13,6 +13,7 @@ mod inspect;
 mod mips;
 mod mods;
 mod pieces;
+mod rage_opt;
 mod run;
 mod shader;
 mod subrender;

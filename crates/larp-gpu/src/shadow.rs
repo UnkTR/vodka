@@ -45,7 +45,7 @@
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use windows::Win32::Graphics::Direct3D12::{D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_HEAP_DESC, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_CUSTOM, D3D12_MEMORY_POOL_L0, D3D12_RESOURCE_DESC, D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, ID3D12Heap, ID3D12Resource};
 use windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC;
@@ -273,6 +273,40 @@ const CARD_LEAST: u64 = 1 << 20;
 /// The most bytes of copies in the card's memory (their "before" twins not
 /// counted: a copy shaders write takes its size twice).
 const CARD_MOST: u64 = 1024 << 20;
+/// Default `Copies` pool cap on `< 10 GiB` VRAM cards (e.g. 8 GB GPUs): 384 MiB
+/// saves ~640 MiB VRAM vs 1024 MiB, overflowing cleanly into host RAM via fallback.
+const CARD_MOST_SMALL: u64 = 384 << 20;
+
+fn card_most_for(adapter_bytes: u64, env_mb: Option<u64>) -> u64 {
+    if let Some(mb) = env_mb {
+        return mb.saturating_shl(20);
+    }
+    if adapter_bytes > 0 && adapter_bytes < (10 << 30) {
+        CARD_MOST_SMALL
+    } else {
+        CARD_MOST
+    }
+}
+
+fn card_most(host: &crate::host::Host) -> u64 {
+    static MOST: OnceLock<u64> = OnceLock::new();
+    *MOST.get_or_init(|| {
+        let env_mb = std::env::var("LARP_COPIES_CAP_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok());
+        let adapter_bytes = host.adapter_memory();
+        let cap = card_most_for(adapter_bytes, env_mb);
+        if cap < CARD_MOST {
+            tracing::info!(
+                cap_mb = cap >> 20,
+                vram_mb = adapter_bytes >> 20,
+                source = if env_mb.is_some() { "LARP_COPIES_CAP_MB" } else { "auto (<10 GiB VRAM)" },
+                "copies pool: card cap set"
+            );
+        }
+        cap
+    })
+}
 
 /// Bytes alive of copies' card sides, and of their "before" twins.
 static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -321,11 +355,11 @@ pub(crate) fn card_hash_bytes(size: u64) -> u64 {
 /// and below 1 GiB (the compare counts in 32 bits), and the
 /// host has what it takes (`Host::card_ready`).
 fn card_for(size: u64, spilled: &mut bool) -> Option<ID3D12Resource> {
-    let (least, most) = (CARD_LEAST, CARD_MOST);
+    let host = host()?;
+    let (least, most) = (CARD_LEAST, card_most(host));
     if size < least || size >= 1 << 30 {
         return None;
     }
-    let host = host()?;
     if !host.card_ready() {
         return None;
     }
@@ -5867,7 +5901,8 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
         }
         window_mirror(start, len, true)
     } else {
-        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > CARD_MOST {
+        let most = host().map_or(CARD_MOST, card_most);
+        if CARD_BYTES[0].load(Ordering::Relaxed) + bytes > most {
             return false;
         }
         mirrored(start, len, true)
@@ -6890,5 +6925,15 @@ mod wide_chunk_tests {
             .expect("worker pool hung on follow-up batch after panic");
         handle2.join().expect("follow-up wrapper thread failed");
         assert_eq!(after.load(Ordering::Relaxed), 16);
+    }
+
+    #[test]
+    fn card_most_for_caps_small_vram_and_honors_override() {
+        assert_eq!(super::card_most_for(7899 << 20, None), 384 << 20);
+        assert_eq!(super::card_most_for(8 << 30, None), 384 << 20);
+        assert_eq!(super::card_most_for(12 << 30, None), 1024 << 20);
+        assert_eq!(super::card_most_for(0, None), 1024 << 20);
+        assert_eq!(super::card_most_for(8 << 30, Some(512)), 512 << 20);
+        assert_eq!(super::card_most_for(16 << 30, Some(256)), 256 << 20);
     }
 }

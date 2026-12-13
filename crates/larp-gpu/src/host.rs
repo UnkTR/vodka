@@ -14693,7 +14693,7 @@ fn swap_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
     })
 }
 
-const BUFFERS: u32 = 2;
+const BUFFERS: u32 = 3;
 
 fn buffers() -> u32 {
     if !crate::xefg::on() && crate::streamline::active() {

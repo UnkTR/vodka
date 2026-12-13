@@ -164,24 +164,36 @@ static LOOK: Mutex<Look> = Mutex::new(Look { frame: 0, at: None, figures: None, 
 /// look that gave them; the system is asked at the first call of a frame
 /// (and after [`HELD`] where none begins). `None`: the system reports none.
 fn look() -> (Option<Figures>, u64) {
-    let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    refresh_look(&mut l);
-    (l.figures, l.heaps)
+    let (figures, heaps, trim_now) = {
+        let mut l = LOOK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let trim_now = refresh_look(&mut l);
+        (l.figures, l.heaps, trim_now)
+    };
+    // Call `mips::force_trim` after releasing `LOOK` so lock order is never inverted.
+    if trim_now {
+        crate::mips::force_trim();
+    }
+    (figures, heaps)
 }
 
-fn refresh_look(l: &mut Look) {
+fn refresh_look(l: &mut Look) -> bool {
     let frame = crate::frame::current();
     if l.at.is_some_and(|at| l.frame == frame && at.elapsed() < HELD) {
-        return;
+        return false;
     }
+    let prev_budget = l.figures.map_or(0, |f| f.budget);
+    let prev_over = l.figures.is_some_and(|f| f.used > f.target());
     l.figures = fresh_figures();
     l.heaps = crate::texheap::bytes().map_or(0, |[heaps, _]| heaps);
     l.placed = 0;
     (l.frame, l.at) = (frame, Some(Instant::now()));
     add(LOOKS, 1);
-    if l.figures.is_some_and(|f| f.used > f.target()) {
+    let now_over = l.figures.is_some_and(|f| f.used > f.target());
+    if now_over {
         add(LOOKS_OVER, 1);
     }
+    let budget_dropped = l.figures.is_some_and(|f| prev_budget != 0 && f.budget < prev_budget);
+    budget_dropped || (now_over && !prev_over)
 }
 
 /// Sample after a large allocation without resetting this frame's placement accounting.
@@ -399,8 +411,10 @@ pub(crate) fn pressure_tick(frame: u64) {
     if frame % SUMMARY_FRAMES == 0 {
         summary(p.level, used, budget, refused);
     }
+    let mut escalated = false;
     if let Some(level) = p.step(Sample { refused, pool_milli, card_over }) {
         PRESSURE_LEVEL.store(u64::from(level), Relaxed);
+        escalated = level >= 1;
         tracing::info!(
             level,
             pool_mb = used >> 20,
@@ -412,6 +426,9 @@ pub(crate) fn pressure_tick(frame: u64) {
         );
     }
     drop(g);
+    if escalated {
+        crate::mips::force_trim();
+    }
     // The pool's budget follows a new scene's demand while the card has room
     // (`crate::pager` "The elastic budget"), outside the pressure's lock.
     if let Some(f) = figures() {

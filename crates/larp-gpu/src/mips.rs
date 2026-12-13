@@ -2045,7 +2045,12 @@ impl Store {
         }
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
-        while free < asked {
+        let floor = if crate::cardmem::pressure_level() >= 1 {
+            0
+        } else {
+            kept_floor(f.target()).min(self.limit)
+        };
+        while free < asked && self.kept_bytes > floor {
             let Some(bytes) = self.drop_oldest(frame) else { break };
             free += bytes;
         }
@@ -2102,8 +2107,34 @@ impl Store {
 }
 
 /// An explicit launch limit takes precedence over the target-based ceiling.
+/// On `< 8 GiB` targets (e.g. 8 GB GPUs), cap kept evicted mips to 128 MiB
+/// on Series X and 160 MiB on Series S so active textures and RT retain headroom.
+fn kept_limit_for(target: u64, cap: Option<u64>, is_series_x: bool) -> u64 {
+    cap.unwrap_or_else(|| {
+        if target > 0 && target < (8 << 30) {
+            if is_series_x { 128 << 20 } else { 160 << 20 }
+        } else {
+            (target / 24).clamp(128 << 20, 512 << 20)
+        }
+    })
+}
+
 fn kept_limit(target: u64, cap: Option<u64>) -> u64 {
-    cap.unwrap_or_else(|| (target / 24).clamp(128 << 20, 512 << 20))
+    kept_limit_for(target, cap, crate::console::current() == crate::console::Console::SeriesX)
+}
+
+/// `LARP_KEPT_FLOOR_MB=<n>`: minimum retained evicted mips under normal pressure
+/// (default 64 MiB; `0` disables floor; automatically drops to 0 when streaming
+/// pressure reaches level >= 1).
+fn kept_floor(_target: u64) -> u64 {
+    static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *FLOOR.get_or_init(|| {
+        let mb = std::env::var("LARP_KEPT_FLOOR_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(64);
+        mb.saturating_shl(20)
+    })
 }
 
 /// `LARP_KEPT_MIPS_MB=<n>`: an optional override of [`kept_limit`], in MiB.
@@ -2142,6 +2173,15 @@ pub(crate) fn submission() {
     if compact_enabled() {
         check_compaction();
     }
+}
+
+/// Immediately re-evaluates and trims kept mip textures on DXGI budget drop or
+/// streaming pressure escalation, bypassing the once-per-frame guard.
+pub(crate) fn force_trim() {
+    with_mips(|m| {
+        m.store.looked = None;
+        m.store.trim();
+    });
 }
 
 // ---------------------------------------------------------------------------
@@ -3700,5 +3740,14 @@ mod read_pool_tests {
         // SAFETY: as above.
         unsafe { std::ptr::write_bytes(next.at, 0, next.len) };
         assert!(next.cap >= next.len);
+    }
+
+    #[test]
+    fn kept_limit_for_scales_by_console_and_honors_cap() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(super::super::kept_limit_for(6908 * MIB, None, true), 128 * MIB);
+        assert_eq!(super::super::kept_limit_for(6908 * MIB, None, false), 160 * MIB);
+        assert_eq!(super::super::kept_limit_for(12 << 30, None, true), 512 * MIB);
+        assert_eq!(super::super::kept_limit_for(6908 * MIB, Some(96 * MIB), true), 96 * MIB);
     }
 }
